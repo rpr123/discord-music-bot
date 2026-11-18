@@ -18,7 +18,6 @@ from ytmusicapi.auth.oauth import OAuthCredentials
 from music_autoplay_logging import describe_autoplay_track, log_autoplay_event
 from music_config import (
     AUTOPLAY_MIN_INTERVAL_SECONDS,
-    DEFAULT_AUTO_TRACKS,
     MAX_AUTO_TRACKS,
     MAX_BULK_TRACKS,
     STREAM_URL_MAX_AGE_SECONDS,
@@ -46,7 +45,6 @@ from music_request_parsing import (
     get_playlist_result_url,
     is_playlist_search_url,
     is_youtube_search_query,
-    parse_auto_request as parse_auto_request_with_policy,
 )
 from music_search_scoring import (
     build_youtube_search_query,
@@ -814,14 +812,6 @@ async def extract_first_info(
 
 def clamp_auto_count(count: int) -> int:
     return clamp_auto_count_with_limit(count, MAX_AUTO_TRACKS)
-
-
-def parse_auto_request(query: str) -> tuple[str, int] | None:
-    return parse_auto_request_with_policy(
-        query,
-        default_count=DEFAULT_AUTO_TRACKS,
-        clamp_count=clamp_auto_count,
-    )
 
 
 async def resolve_track_stream(track: Track) -> None:

@@ -63,32 +63,6 @@ class MusicExtractionModuleTests(unittest.TestCase):
         )
 
 
-class AutoRequestParsingTests(unittest.TestCase):
-    def test_auto_parser_uses_runtime_default_setting(self) -> None:
-        with patch.object(music_extraction, "DEFAULT_AUTO_TRACKS", 7):
-            self.assertEqual(
-                music_extraction.parse_auto_request("auto: back number"),
-                ("back number", 7),
-            )
-
-    def test_auto_parser_uses_runtime_max_setting(self) -> None:
-        with patch.object(music_extraction, "MAX_AUTO_TRACKS", 9):
-            self.assertEqual(music_extraction.clamp_auto_count(999), 9)
-            self.assertEqual(
-                music_extraction.parse_auto_request("auto999: lofi chill"),
-                ("lofi chill", 9),
-            )
-
-    def test_auto_parser_uses_clamp_monkeypatch(self) -> None:
-        with patch.object(music_extraction, "clamp_auto_count", return_value=8) as clamp:
-            self.assertEqual(
-                music_extraction.parse_auto_request("auto999: lofi chill"),
-                ("lofi chill", 8),
-            )
-
-        clamp.assert_called_once_with(999)
-
-
 class SearchExtractionTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_search_uses_flat_candidates_and_selector(self) -> None:
         entries = [

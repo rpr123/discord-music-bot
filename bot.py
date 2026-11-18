@@ -73,7 +73,6 @@ from music_extraction import (
     extract_auto_tracks_from_seed,
     extract_track,
     extract_tracks,
-    parse_auto_request,
     resolve_track_stream,
     shutdown_auxiliary_operations,
     shutdown_auxiliary_workers,
@@ -85,7 +84,7 @@ from music_lyrics_sources import (
     lookup_native_song,
     lookup_track_lyrics,
 )
-from music_request_parsing import parse_music_request
+from music_request_parsing import is_bulk_youtube_url
 from music_track_metadata import get_track_identity_keys
 from music_config import (
     AUDIO_READ_AHEAD,
@@ -2841,15 +2840,9 @@ async def enqueue_tracks(
         return False
 
     try:
-        auto_request = parse_auto_request(query)
-        if auto_request:
-            query, parsed_auto_count = auto_request
-            auto_count = auto_count or parsed_auto_count
-            bulk = True
-        else:
-            query, parsed_search_kind, parsed_bulk = parse_music_request(query)
-            search_kind = search_kind or parsed_search_kind
-            bulk = parsed_bulk if bulk is None else bulk
+        query = query.strip()
+        if bulk is None:
+            bulk = is_bulk_youtube_url(query)
 
         tracks = (
             await extract_auto_tracks(query, requester.display_name, auto_count, requester.id)

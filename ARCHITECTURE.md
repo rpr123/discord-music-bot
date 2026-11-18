@@ -31,7 +31,7 @@ Production supporting module들은 더 낮은 수준의 supporting module을 단
 | `music_config.py` | `.env`와 설정값 파싱, yt-dlp·FFmpeg 옵션, logger, 길드별 channel/control message/autoplay 설정의 JSON 저장 |
 | `music_models.py` | `Track`, `GuildMusicState`, autoplay/recent history entry와 queue·stream·retry에 가까운 mutation helper |
 | `music_discord_display.py` | Discord 응답·삭제 helper와 track/player/queue/recent/lyrics embed 및 첨부 파일 생성 |
-| `music_request_parsing.py` | YouTube URL·검색·playlist 구분과 album/playlist/auto 요청 파싱 |
+| `music_request_parsing.py` | YouTube URL·검색·playlist 구분, 재생목록 검색 주소와 auto 곡 수 제한 |
 | `music_search_scoring.py` | 제목·아티스트 정규화, YouTube Music result 변환, 일반 YouTube 후보 점수화와 query 해석 |
 | `music_track_metadata.py` | yt-dlp info에서 video·stream·codec·thumbnail metadata 추출, `Track` 생성과 identity key 구성 |
 | `music_ytdl.py` | yt-dlp cache·rate limit·circuit breaker, priority job scheduling, timeout·cancellation과 subprocess 정리 |

@@ -225,11 +225,11 @@ def make_idle_player_embed() -> discord.Embed:
     return discord.Embed(
         title=IDLE_PANEL_TITLE,
         description=(
-            "음성 채널에 들어간 뒤 아래 형식으로 메시지를 보내 주세요.\n\n"
-            "`곡명` 또는 `YouTube URL`\n"
-            "`album: 앨범명`\n"
-            "`playlist: 플레이리스트명`\n"
-            "`auto: 곡명`, `auto12: 곡명` 또는 `auto 12: 곡명`\n\n"
+            "음성 채널에 들어간 뒤 곡명이나 YouTube URL을 메시지로 보내 주세요.\n\n"
+            "여러 곡은 슬래시 명령어로 신청해요.\n"
+            "`/자동` `/auto` 곡명 (곡수): 비슷한 곡 여러 개\n"
+            "`/앨범` `/album` 앨범명\n"
+            "`/재생목록` `/playlist` 재생목록명\n\n"
             "자동재생은 아래 버튼으로 켜고 끌 수 있어요."
         ),
         color=discord.Color.blurple(),

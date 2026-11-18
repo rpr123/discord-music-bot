@@ -8,15 +8,15 @@ Python 기반 디스코드 음악 봇입니다. 음악 신청 전용 채널에 �
 
 - `/setupmusic`으로 음악 신청 전용 텍스트 채널 생성 또는 지정
 - 전용 채널에 `아이유 좋은날`, `https://youtube.com/...`처럼 메시지만 보내서 재생
-- `album: 앨범명`, `playlist: 플레이리스트명`으로 앨범·재생목록을 통째로 추가하고, YouTube 재생목록 링크도 여러 곡을 한 번에 추가
-- `auto: 곡명`, `auto12: 곡명`, `auto 12: 곡명`으로 관련 곡 여러 개 추가
+- 슬래시 명령어 `/앨범`·`/album`, `/재생목록`·`/playlist`로 앨범·재생목록을 통째로 추가하고, YouTube 재생목록 링크 메시지도 여러 곡을 한 번에 추가
+- 슬래시 명령어 `/자동`·`/auto`로 관련 곡 여러 개 추가
 - 컨트롤 패널에서 자동재생을 켜면 대기열이 5곡보다 적을 때 관련 곡을 계속 보충
 - 곡명과 `auto` 시드는 YouTube Music 카탈로그를 먼저 확인하고 일반 YouTube를 fallback으로 사용
 - 전용 채널에 항상 유지되는 컨트롤 패널에서 재생 상태와 다음 곡 확인, 재생/일시정지, 스킵, 마지막 신청곡으로 이동, 정지, 반복, 셔플, 대기열 관리, 최근 재생곡 열람
 - 현재 곡의 원문 가사를 별도 메시지로 자동 표시하고 곡이 바뀌면 같은 메시지를 갱신
 - 음성 채널에서 사람이 모두 나가면 재생과 대기열을 정리하고 자동 퇴장
 
-곡 검색과 추가는 전용 채널 메시지로만 처리합니다.
+한 곡 신청은 전용 채널 메시지로, 여러 곡 신청(자동·앨범·재생목록)은 슬래시 명령어로 합니다. 예전 `auto:`·`album:`·`playlist:` 메시지 형식은 없앴습니다.
 
 ## 준비물
 
@@ -107,7 +107,7 @@ Copy-Item .env.example .env
 | 설정 | 기본값 | 의미 |
 | --- | --- | --- |
 | `MAX_BULK_TRACKS` | `50` | 앨범·재생목록을 한 번에 추가할 최대 곡 수 |
-| `DEFAULT_AUTO_TRACKS` / `MAX_AUTO_TRACKS` | `8` / `25` | `auto:` 요청의 기본·최대 곡 수 |
+| `DEFAULT_AUTO_TRACKS` / `MAX_AUTO_TRACKS` | `8` / `25` | `/자동` 요청의 기본·최대 곡 수 |
 | `AUTOPLAY_REFILL_CANDIDATES` | `25` | 자동재생 보충이 한 번에 받는 YouTube Radio 후보 수 |
 | `AUTOPLAY_HISTORY_TTL_SECONDS` | `43200` | 자동재생 중복 방지와 최근 재생 목록의 보관 시간(12시간) |
 | `AUTOPLAY_START_DELAY_SECONDS` | `10` | 곡 시작 뒤 자동재생 보충을 시작하기까지의 지연 |
@@ -162,21 +162,17 @@ python bot.py
 
 ```text
 아이유 좋은날
-album: NewJeans Get Up
-playlist: lofi beats
-auto: back number
-auto12: lofi chill
-auto 12: lofi chill
+https://www.youtube.com/watch?v=...
 https://www.youtube.com/playlist?list=...
 ```
 
-자동·앨범·재생목록 신청은 슬래시 명령어로도 할 수 있습니다. 한 곡 신청은 메시지로 합니다. 같은 명령어가 한글·영어 이름으로 하나씩 있어 입력 상태를 바꾸지 않아도 됩니다. 어느 채널에서 써도 되고, 응답은 본인에게만 보입니다.
+자동·앨범·재생목록 신청은 슬래시 명령어로 합니다. 한 곡 신청은 메시지로 합니다. 같은 명령어가 한글·영어 이름으로 하나씩 있어 입력 상태를 바꾸지 않아도 됩니다. 어느 채널에서 써도 되고, 응답은 본인에게만 보입니다.
 
-| 명령어 | 칸 | 메시지 신청과 같은 입력 |
+| 명령어 | 칸 | 예시 |
 | --- | --- | --- |
-| `/자동`, `/auto` | `곡명`, `곡수`(선택, 1~`MAX_AUTO_TRACKS`, 기본 `DEFAULT_AUTO_TRACKS`) | `auto12: lofi chill` |
-| `/앨범`, `/album` | `곡명` | `album: NewJeans Get Up` |
-| `/재생목록`, `/playlist` | `곡명` | `playlist: lofi beats` |
+| `/자동`, `/auto` | `곡명`, `곡수`(선택, 1~`MAX_AUTO_TRACKS`, 기본 `DEFAULT_AUTO_TRACKS`) | `/자동 곡명:lofi chill 곡수:12` |
+| `/앨범`, `/album` | `곡명` | `/앨범 곡명:NewJeans Get Up` |
+| `/재생목록`, `/playlist` | `곡명` | `/재생목록 곡명:lofi beats` |
 
 재생 중인 봇을 조작하거나 새 곡을 신청하려면 봇과 같은 음성 채널에 있어야 합니다. 봇이 재생 중일 때 다른 음성 채널의 요청으로 이동하지 않습니다.
 
@@ -224,7 +220,7 @@ https://www.youtube.com/playlist?list=...
 
 ### 자동재생
 
-컨트롤 패널에서 자동재생을 켜면 대기열이 5곡보다 적을 때마다 대기열의 마지막 곡(대기열이 비었으면 현재 곡)을 시드로 `auto:`와 같은 방식의 YouTube Radio 후보를 받아 한 곡씩 채웁니다. 보충은 곡이 시작되고 `AUTOPLAY_START_DELAY_SECONDS` 뒤에 시작합니다.
+컨트롤 패널에서 자동재생을 켜면 대기열이 5곡보다 적을 때마다 대기열의 마지막 곡(대기열이 비었으면 현재 곡)을 시드로 `/자동`과 같은 방식의 YouTube Radio 후보를 받아 한 곡씩 채웁니다. 보충은 곡이 시작되고 `AUTOPLAY_START_DELAY_SECONDS` 뒤에 시작합니다.
 
 후보 조회와 후보 풀:
 
@@ -236,7 +232,7 @@ https://www.youtube.com/playlist?list=...
 
 품질 점수:
 
-- 후보는 Radio 순서, 길이, 풀·숏·게임·커버·반복 표시, 공식 영상 여부와 실제 라이브 상태를 합산해 점수를 매깁니다. 수동 `autoN:`에도 같은 점수를 적용합니다.
+- 후보는 Radio 순서, 길이, 풀·숏·게임·커버·반복 표시, 공식 영상 여부와 실제 라이브 상태를 합산해 점수를 매깁니다. 수동 `/자동` 신청에도 같은 점수를 적용합니다.
 - Cover와 녹화된 Live 버전은 기본 -80점이지만, 검색어나 현재 시드가 같은 스타일이면 그 스타일 벌점은 0점입니다.
 - 백그라운드 자동재생은 시드에 Cover 의도가 없으면 Cover 후보를 아예 제외합니다(`cover_excluded`). 이 때문에 다시 조회하지는 않습니다.
 - 실제 진행·예정·종료 방송은 Live 스타일을 원해도 -200점입니다.
@@ -285,7 +281,7 @@ https://www.youtube.com/playlist?list=...
 ### YouTube 요청 관리
 
 - yt-dlp는 별도 작업 프로세스에서 실행되며, 타임아웃이나 취소가 발생하면 남은 작업도 함께 종료합니다. 기본 한 개의 worker가 재생 직전 스트림 해석, 사용자 검색, 앨범·재생목록, 자동재생 순서로 대기 작업을 고릅니다.
-- 일반 작업 사이에는 `YTDL_MIN_INTERVAL_SECONDS`, 백그라운드 자동재생 조회에는 더 보수적인 `AUTOPLAY_MIN_INTERVAL_SECONDS`를 둡니다. 사용자가 직접 실행한 검색과 `autoN:` 요청은 일반 간격을 씁니다.
+- 일반 작업 사이에는 `YTDL_MIN_INTERVAL_SECONDS`, 백그라운드 자동재생 조회에는 더 보수적인 `AUTOPLAY_MIN_INTERVAL_SECONDS`를 둡니다. 사용자가 직접 실행한 검색과 `/자동` 요청은 일반 간격을 씁니다.
 - 현재 곡 재생에 필요한 스트림 해석은 간격을 기다리지 않고, 간격을 기다리는 자동재생 작업보다 먼저 실행됩니다.
 - 곡이 시작되면 가사는 `LYRICS_START_DELAY_SECONDS`, 자동재생은 `AUTOPLAY_START_DELAY_SECONDS` 뒤에 시작해 FFmpeg·자동재생·가사 조회가 곡 전환 순간에 몰리지 않게 합니다.
 - YouTube Music 메타데이터 조회는 yt-dlp worker와 분리된 보조 네트워크 슬롯 하나를 쓰므로, 느린 메타데이터 요청이 재생용 스트림 해석을 막지 않습니다.
@@ -296,7 +292,7 @@ https://www.youtube.com/playlist?list=...
 
 자동재생 검색·선택 기록은 기본적으로 `logs/autoplay.jsonl`에 UTF-8 JSONL(한 줄에 JSON 하나)로 저장합니다. `LOG_LEVEL`과 별개로 동작하며 `AUTOPLAY_LOG_ENABLED=false`로 끌 수 있습니다. 기본 보관량은 현재 파일과 `.1`~`.3`을 합쳐 약 20 MiB이며, 오래된 파일은 순환 시 교체되므로 장기 비교할 기록은 따로 보관하세요.
 
-- `search_results`: 검색 ID, 시드, Radio/검색 주소, 스타일 의도, 후보 전체의 원래 순위·품질 총점·점수 계산용 메타데이터와 추출 결과(`candidate`, `seed_or_duplicate`, `invalid_video_id`, `cover_excluded`, `candidate_limit`). 수동 `autoN:`도 포함합니다.
+- `search_results`: 검색 ID, 시드, Radio/검색 주소, 스타일 의도, 후보 전체의 원래 순위·품질 총점·점수 계산용 메타데이터와 추출 결과(`candidate`, `seed_or_duplicate`, `invalid_video_id`, `cover_excluded`, `candidate_limit`). 수동 `/자동` 신청도 포함합니다.
 - `selection`: 서버 ID, 검색/캐시 구분, 각 후보의 최근 재생 여부·마지막 재생 후 경과 초·적용 감점·선택 점수와 결과(`queued`, `cached`, `hard_excluded`, `recent_requires_search`, `not_selected`). `search_id`와 `track_id`로 원래 검색 결과와 연결합니다. 새 곡 우선 정책이므로 선택 점수만으로 최종 순서를 해석하지 않습니다.
 - `search_failed`: 백그라운드 검색 오류 종류와 다음 재시도 대기 시간.
 
@@ -317,7 +313,7 @@ python -m unittest discover -s tests -q
 
 ### 로컬 음원으로 Discord 흐름 테스트
 
-실제 Discord 연결과 FFmpeg 재생 흐름을 YouTube 검색 없이 점검하려면 개발 하네스를 사용하세요. 일반 곡, `album:`, `playlist:`와 수동 `autoN:` 신청을 로컬 트랙으로 시험할 수 있으며, 봇 token과 테스트 서버가 필요합니다. 지속 자동재생의 Radio 보충 경로는 로컬 구현으로 바꾸지 않으므로 컨트롤 패널의 자동재생을 끈 상태로 사용하세요.
+실제 Discord 연결과 FFmpeg 재생 흐름을 YouTube 검색 없이 점검하려면 개발 하네스를 사용하세요. 일반 곡 메시지와 `/앨범`, `/재생목록`, `/자동` 신청을 로컬 트랙으로 시험할 수 있으며, 봇 token과 테스트 서버가 필요합니다. 지속 자동재생의 Radio 보충 경로는 로컬 구현으로 바꾸지 않으므로 컨트롤 패널의 자동재생을 끈 상태로 사용하세요.
 
 ```bash
 ffmpeg -f lavfi -i "sine=frequency=440:duration=15" test-tone.wav

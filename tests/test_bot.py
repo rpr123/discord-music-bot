@@ -425,8 +425,9 @@ class AutoRequestEnqueueTests(unittest.IsolatedAsyncioTestCase):
                 guild_id,
                 channel,
                 Requester(),
-                "auto5: back number",
+                "back number",
                 initial_response=initial_response,
+                auto_count=5,
             )
 
         self.assertTrue(result)
