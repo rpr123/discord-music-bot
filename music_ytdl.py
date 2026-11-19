@@ -22,6 +22,7 @@ from music_config import (
     YTDL_WORKER_PATH,
     logger,
 )
+from music_egress import YouTubeEgress, stamp_stream_proxy, with_proxy
 
 ytdl_rate_lock = asyncio.Lock()
 ytdl_cache_lock = asyncio.Lock()
@@ -72,14 +73,15 @@ def trip_youtube_circuit(error: BaseException) -> bool:
     if get_youtube_circuit_retry_after() > 0:
         return True
 
-    youtube_circuit_open_until = time.monotonic() + YOUTUBE_CIRCUIT_BREAKER_SECONDS
-    youtube_circuit_reason = str(error)
-    logger.error(
-        "YouTube circuit opened for %s seconds: %s",
-        YOUTUBE_CIRCUIT_BREAKER_SECONDS,
-        error,
-    )
+    open_youtube_circuit(YOUTUBE_CIRCUIT_BREAKER_SECONDS, str(error))
     return True
+
+
+def open_youtube_circuit(seconds: float, reason: str) -> None:
+    global youtube_circuit_open_until, youtube_circuit_reason
+    youtube_circuit_open_until = time.monotonic() + seconds
+    youtube_circuit_reason = reason
+    logger.error("YouTube circuit opened for %s seconds: %s", seconds, reason)
 
 
 def ensure_youtube_circuit_closed() -> None:
@@ -351,6 +353,59 @@ async def run_ytdl_worker(
         )
 
 
+async def run_ytdl_worker_with_fallback(
+    options: dict,
+    query: str,
+    deadline: float,
+    *,
+    label: str,
+    job_kind: str,
+    priority: str,
+    queue_wait_seconds: float,
+) -> dict:
+    """Run yt-dlp on the first YouTube route that is not blocked.
+
+    A block on one route moves the same request to the next route. Only when
+    every route is blocked does the error reach the caller, with the circuit
+    already open until the earliest route may be tried again.
+    """
+    loop = asyncio.get_running_loop()
+    while True:
+        route = await youtube_egress.acquire()
+        if route is None:
+            retry_after = youtube_egress.retry_after_seconds()
+            if get_youtube_circuit_retry_after() <= 0:
+                open_youtube_circuit(retry_after, "All YouTube routes are blocked.")
+            raise YouTubeCircuitOpenError(retry_after, youtube_circuit_reason)
+
+        remaining_timeout = deadline - loop.time()
+        if remaining_timeout <= 0:
+            raise asyncio.TimeoutError
+        try:
+            info = await run_ytdl_worker(
+                with_proxy(options, route.proxy),
+                query,
+                remaining_timeout,
+                label=label if route.proxy is None else f"{label} via {route.name}",
+                job_kind=job_kind,
+                priority=priority,
+                queue_wait_seconds=queue_wait_seconds,
+            )
+        except Exception as error:
+            if not youtube_egress.has_fallback or not is_youtube_block_error(error):
+                raise
+            await youtube_egress.report_block(route, error)
+            if youtube_egress.next_route() is None:
+                open_youtube_circuit(youtube_egress.retry_after_seconds(), str(error))
+                raise
+            continue
+
+        youtube_egress.report_success(route)
+        if route.proxy is not None:
+            stamp_stream_proxy(info, route.proxy)
+        return info
+
+
 class YtdlPriorityScheduler:
     def __init__(self, max_concurrency: int = 1) -> None:
         self.max_concurrency = max(1, max_concurrency)
@@ -568,10 +623,10 @@ class YtdlPriorityScheduler:
             raise asyncio.TimeoutError
 
         job.worker_started = True
-        return await run_ytdl_worker(
+        return await run_ytdl_worker_with_fallback(
             job.options,
             job.query,
-            remaining_timeout,
+            job.deadline,
             label=job.label,
             job_kind=job.job_kind.log_name,
             priority=str(int(job.job_kind)),
@@ -629,4 +684,5 @@ class YtdlPriorityScheduler:
             raise asyncio.CancelledError
 
 
+youtube_egress = YouTubeEgress.from_config()
 ytdl_scheduler = YtdlPriorityScheduler(YTDL_MAX_CONCURRENT_EXTRACTIONS)

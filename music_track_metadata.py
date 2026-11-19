@@ -4,7 +4,7 @@ import re
 import time
 import urllib.parse
 
-from music_models import Track
+from music_models import STREAM_PROXY_INFO_KEY, Track
 from music_search_scoring import (
     clean_track_title,
     normalize_artist_name,
@@ -267,5 +267,8 @@ def make_track_from_info(
             info.get("_music_bot_extracted_at", time.monotonic())
             if stream_url
             else None
+        ),
+        stream_proxy=(
+            info.get(STREAM_PROXY_INFO_KEY) if stream_url else None
         ),
     )

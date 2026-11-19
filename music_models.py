@@ -12,6 +12,8 @@ import discord
 AUTOPLAY_HISTORY_SIZE = 200
 AUTOPLAY_CANDIDATE_POOL_CAP = 6
 MAX_PLAYBACK_ATTEMPTS = 2
+# yt-dlp info key for the HTTP proxy a stream URL was resolved through.
+STREAM_PROXY_INFO_KEY = "_music_bot_stream_proxy"
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,8 @@ class Track:
     uploader: str | None = None
     audio_codec: str | None = None
     stream_resolved_at: float | None = None
+    # HTTP proxy the stream URL was resolved through; FFmpeg must use it too.
+    stream_proxy: str | None = None
     playback_attempts: int = 0
     force_transcode: bool = False
     lyrics: str | None = None
@@ -93,6 +97,8 @@ class GuildMusicState:
     empty_channel_task: asyncio.Task[None] | None = None
     idle_voice_task: asyncio.Task[None] | None = None
     playback_generation: int = 0
+    youtube_resume_task: asyncio.Task[None] | None = None
+    youtube_wait_notified: bool = False
 
 
 def remove_queued_track(state: GuildMusicState, index: int) -> Track | None:
@@ -157,6 +163,7 @@ def reset_track_playback_state(track: Track) -> None:
 def invalidate_track_stream(track: Track) -> None:
     track.stream_url = None
     track.stream_resolved_at = None
+    track.stream_proxy = None
 
 
 def requeue_track_after_playback_error(

@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import functools
+import math
 import random
 import shutil
 import time
@@ -120,10 +121,12 @@ from music_config import (
     set_control_message_id,
     set_music_channel,
 )
+from music_egress import ProxiedFFmpegOpusAudio
 from music_ytdl import (
     YouTubeCircuitOpenError,
     YtdlJobKind,
     wait_for_task_completion_despite_cancellation,
+    youtube_egress,
     ytdl_scheduler,
 )
 
@@ -374,7 +377,10 @@ class MusicBot(commands.Bot):
                 finally:
                     await shutdown_auxiliary_operations()
             finally:
-                await ytdl_scheduler.shutdown()
+                try:
+                    await ytdl_scheduler.shutdown()
+                finally:
+                    youtube_egress.stop_all()
         finally:
             try:
                 await shutdown_auxiliary_workers()
@@ -3350,6 +3356,59 @@ async def restore_control_panels() -> None:
             logger.exception("Failed to restore music control panel in guild %s", guild.id)
 
 
+YOUTUBE_RESUME_MARGIN_SECONDS = 5.0
+
+
+async def hold_queue_until_youtube_returns(
+    guild_id: int,
+    generation: int,
+    state: GuildMusicState,
+    track: Track,
+    retry_after_seconds: int,
+) -> None:
+    """Keep the queue while every YouTube route is blocked and resume later."""
+    async with state.lock:
+        if state.current is track:
+            reset_track_playback_attempts(track)
+            state.queue.appendleft(track)
+            state.current = None
+
+    delay = retry_after_seconds + YOUTUBE_RESUME_MARGIN_SECONDS
+    logger.warning(
+        "YouTube is blocked; holding %s queued track(s) in guild %s and "
+        "retrying in %.0f seconds",
+        len(state.queue),
+        guild_id,
+        delay,
+    )
+    if state.youtube_resume_task and not state.youtube_resume_task.done():
+        state.youtube_resume_task.cancel()
+    state.youtube_resume_task = create_housekeeping_task(
+        resume_after_youtube_block(guild_id, generation, delay)
+    )
+    if not state.youtube_wait_notified:
+        state.youtube_wait_notified = True
+        minutes = max(1, math.ceil(delay / 60))
+        await notify_playback_error(
+            state,
+            "YouTube 접속이 잠시 막혀 있어요. 대기열은 그대로 두고 "
+            f"약 {minutes}분 뒤 자동으로 이어서 재생할게요.",
+        )
+
+
+async def resume_after_youtube_block(
+    guild_id: int,
+    generation: int,
+    delay: float,
+) -> None:
+    await asyncio.sleep(delay)
+    state = get_state(guild_id)
+    if generation != state.playback_generation or not state.queue:
+        return
+    logger.info("Retrying playback in guild %s after YouTube block", guild_id)
+    schedule_play_next_after_current(guild_id, generation)
+
+
 async def play_next(guild_id: int, announce: bool = True) -> None:
     state = get_state(guild_id)
     current_task = asyncio.current_task()
@@ -3425,17 +3484,36 @@ async def play_next(guild_id: int, announce: bool = True) -> None:
                     not used_opus_copy,
                     max(0, attempt_number - 1),
                 )
-                source = discord.FFmpegOpusAudio(
-                    track.stream_url,
+                ffmpeg_options = dict(
                     bitrate=128,
                     codec="copy" if used_opus_copy else None,
                     executable=FFMPEG_EXECUTABLE,
                     **FFMPEG_OPTIONS,
                 )
+                if track.stream_proxy:
+                    source = ProxiedFFmpegOpusAudio(
+                        track.stream_url,
+                        http_proxy=track.stream_proxy,
+                        **ffmpeg_options,
+                    )
+                else:
+                    source = discord.FFmpegOpusAudio(
+                        track.stream_url,
+                        **ffmpeg_options,
+                    )
                 if AUDIO_READ_AHEAD:
                     source = BufferedOpusAudio(source, label=track.title)
             except asyncio.CancelledError:
                 raise
+            except YouTubeCircuitOpenError as error:
+                await hold_queue_until_youtube_returns(
+                    guild_id,
+                    generation,
+                    state,
+                    track,
+                    error.retry_after_seconds,
+                )
+                return
             except Exception:
                 retrying = requeue_track_after_playback_error(
                     state,
@@ -3557,6 +3635,7 @@ async def play_next(guild_id: int, announce: bool = True) -> None:
                     source.cleanup()
                 raise
 
+            state.youtube_wait_notified = False
             history_now = time.monotonic()
             remember_autoplay_track(state, track, now=history_now)
             remember_recent_playback(state, track, now=history_now)

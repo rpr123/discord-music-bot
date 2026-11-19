@@ -39,7 +39,7 @@ from music_config import (
     logger,
     resolve_project_path,
 )
-from music_models import Track, invalidate_track_stream
+from music_models import STREAM_PROXY_INFO_KEY, Track, invalidate_track_stream
 from music_request_parsing import (
     clamp_auto_count as clamp_auto_count_with_limit,
     get_playlist_result_url,
@@ -848,6 +848,7 @@ async def resolve_track_stream(track: Track) -> None:
     track.duration = info.get("duration") or track.duration
     track.stream_url = stream_url
     track.stream_resolved_at = time.monotonic()
+    track.stream_proxy = info.get(STREAM_PROXY_INFO_KEY)
     track.thumbnail_url = get_thumbnail_url(info) or track.thumbnail_url
     track.artist = info.get("artist") or info.get("creator") or track.artist
     track.song_name = info.get("track") or info.get("alt_title") or track.song_name

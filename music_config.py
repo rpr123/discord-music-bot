@@ -173,6 +173,25 @@ YOUTUBE_MUSIC_LOCATION = os.getenv("YOUTUBE_MUSIC_LOCATION", "").strip()
 YOUTUBE_CIRCUIT_BREAKER_SECONDS = parse_positive_int_env(
     "YOUTUBE_CIRCUIT_BREAKER_SECONDS", 1800
 )
+# Fallback routes used, in order, while YouTube blocks the server's own IP.
+# Each entry is a wireproxy config whose [http] BindAddress is the proxy.
+YOUTUBE_FALLBACK_WIREPROXY_CONFIGS = [
+    resolve_project_path(value.strip())
+    for value in os.getenv("YOUTUBE_FALLBACK_WIREPROXY_CONFIGS", "").split(",")
+    if value.strip()
+]
+WIREPROXY_PATH = resolve_project_path(os.getenv("WIREPROXY_PATH", "warp/wireproxy"))
+# A blocked fallback route reconnects this many times (new exit IP) before
+# it is skipped for YOUTUBE_CIRCUIT_BREAKER_SECONDS.
+try:
+    YOUTUBE_FALLBACK_MAX_RECONNECTS = max(
+        0, int(os.getenv("YOUTUBE_FALLBACK_MAX_RECONNECTS", "2"))
+    )
+except ValueError:
+    logger.warning(
+        "YOUTUBE_FALLBACK_MAX_RECONNECTS must be an integer. Falling back to 2."
+    )
+    YOUTUBE_FALLBACK_MAX_RECONNECTS = 2
 EMPTY_CHANNEL_DISCONNECT_DELAY_SECONDS = 3
 IDLE_VOICE_DISCONNECT_DELAY_SECONDS = parse_nonnegative_float_env(
     "IDLE_VOICE_DISCONNECT_DELAY_SECONDS", 300.0

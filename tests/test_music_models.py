@@ -145,6 +145,7 @@ class MusicModelTests(unittest.TestCase):
                 "uploader",
                 "audio_codec",
                 "stream_resolved_at",
+                "stream_proxy",
                 "playback_attempts",
                 "force_transcode",
                 "lyrics",
@@ -186,6 +187,8 @@ class MusicModelTests(unittest.TestCase):
                 "empty_channel_task",
                 "idle_voice_task",
                 "playback_generation",
+                "youtube_resume_task",
+                "youtube_wait_notified",
             ),
         )
 

@@ -10,3 +10,4 @@ __pycache__/
 *.pyd
 .pytest_cache/
 logs/
+warp/
