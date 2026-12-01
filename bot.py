@@ -106,6 +106,7 @@ from music_config import (
     MUSIC_CHANNEL_NAME,
     MUSIC_FEEDBACK_DELETE_SECONDS,
     NATIVE_METADATA_LYRICS,
+    NEXT_STREAM_PREFETCH_LEAD_SECONDS,
     QUEUE_DELETE_RESPONSE_DELETE_SECONDS,
     QUEUE_SELECT_LIMIT,
     VOICE_DISCONNECT_TIMEOUT_SECONDS,
@@ -295,6 +296,7 @@ async def cancel_music_background_tasks_for_shutdown() -> None:
             for attribute in (
                 "advance_task",
                 "noncritical_task",
+                "stream_prefetch_task",
                 "autoplay_task",
                 "lyrics_task",
                 "empty_channel_task",
@@ -2085,6 +2087,82 @@ def cancel_noncritical_tasks(state: GuildMusicState) -> None:
     state.noncritical_task = None
 
 
+def cancel_stream_prefetch(state: GuildMusicState) -> None:
+    task = state.stream_prefetch_task
+    if task and not task.done():
+        task.cancel()
+    state.stream_prefetch_task = None
+    state.stream_prefetch_track = None
+
+
+def schedule_next_stream_prefetch(
+    guild_id: int,
+    track: Track,
+) -> asyncio.Task[None] | None:
+    if bot_shutdown_started or NEXT_STREAM_PREFETCH_LEAD_SECONDS <= 0:
+        return None
+    state = get_state(guild_id)
+    cancel_stream_prefetch(state)
+    task = asyncio.create_task(
+        prefetch_next_track_stream(guild_id, state.playback_generation, track)
+    )
+    state.stream_prefetch_task = task
+    return task
+
+
+async def prefetch_next_track_stream(
+    guild_id: int,
+    generation: int,
+    track: Track,
+) -> None:
+    """Resolve the next queued track's stream shortly before ``track`` ends."""
+    state = get_state(guild_id)
+    current_task = asyncio.current_task()
+    lead_seconds = NEXT_STREAM_PREFETCH_LEAD_SECONDS
+    next_track: Track | None = None
+    try:
+        delay_seconds = max(0.0, float(track.duration or 0) - lead_seconds)
+        if delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)
+        if (
+            generation != state.playback_generation
+            or state.current is not track
+            or not state.queue
+        ):
+            return
+        next_track = state.queue[0]
+        state.stream_prefetch_track = next_track
+        await resolve_track_stream(
+            next_track,
+            # Keep a margin for pauses and a late switch to the next track.
+            min_remaining_seconds=lead_seconds * 2,
+            label="next stream prefetch",
+            job_kind=YtdlJobKind.USER_REQUEST,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        # The normal resolve at the switch handles retries and YouTube blocks.
+        logger.info(
+            "Next stream prefetch failed for %s: %s",
+            next_track.title if next_track else "unknown",
+            str(error).splitlines()[0][:200] if str(error) else type(error).__name__,
+        )
+    finally:
+        if state.stream_prefetch_task is current_task:
+            state.stream_prefetch_task = None
+            state.stream_prefetch_track = None
+
+
+async def wait_for_stream_prefetch(state: GuildMusicState, track: Track) -> None:
+    """Let an in-flight prefetch of ``track`` finish instead of resolving twice."""
+    task = state.stream_prefetch_task
+    if task is None or task.done() or state.stream_prefetch_track is not track:
+        return
+    # asyncio.wait does not raise if the prefetch itself gets cancelled.
+    await asyncio.wait({task})
+
+
 def schedule_noncritical_tasks(
     guild_id: int,
     track: Track,
@@ -2493,6 +2571,7 @@ def stop_playback(state: GuildMusicState, guild_id: int) -> None:
         reset_track_playback_state(state.current)
     state.current = None
     cancel_noncritical_tasks(state)
+    cancel_stream_prefetch(state)
     cancel_autoplay_refill(state)
     cancel_lyrics_publish(state)
     schedule_lyrics_message_cleanup(guild_id, state)
@@ -3471,6 +3550,7 @@ async def play_next(guild_id: int, announce: bool = True) -> None:
             used_opus_copy = False
             attempt_number = track.playback_attempts
             try:
+                await wait_for_stream_prefetch(state, track)
                 await resolve_track_stream(track)
                 used_opus_copy = (
                     not track.force_transcode
@@ -3643,6 +3723,7 @@ async def play_next(guild_id: int, announce: bool = True) -> None:
                 await update_control_panel(guild_id, state)
             if state.current is track:
                 schedule_noncritical_tasks(guild_id, track)
+                schedule_next_stream_prefetch(guild_id, track)
             return
     finally:
         if state.advance_task is current_task:

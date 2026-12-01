@@ -207,6 +207,11 @@ AUTOPLAY_START_DELAY_SECONDS = parse_nonnegative_float_env(
 LYRICS_START_DELAY_SECONDS = parse_nonnegative_float_env(
     "LYRICS_START_DELAY_SECONDS", 3.0
 )
+# Resolve the next queued track's stream this long before the current track
+# ends, so the switch does not wait on yt-dlp (about 2 seconds per song).
+NEXT_STREAM_PREFETCH_LEAD_SECONDS = parse_nonnegative_float_env(
+    "NEXT_STREAM_PREFETCH_LEAD_SECONDS", 60.0
+)
 AUTOPLAY_BUTTON_CUSTOM_ID = "music:autoplay"
 CONTROL_PANEL_HISTORY_LIMIT = 100
 YTDL_BASE_OPTIONS = {

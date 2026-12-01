@@ -90,6 +90,8 @@ class GuildMusicState:
     pending_advance_generation: int | None = None
     pending_advance_announce: bool = False
     noncritical_task: asyncio.Task[None] | None = None
+    stream_prefetch_task: asyncio.Task[None] | None = None
+    stream_prefetch_track: Track | None = None
     autoplay_task: asyncio.Task[None] | None = None
     lyrics_task: asyncio.Task[None] | None = None
     lyrics_message: discord.Message | None = None

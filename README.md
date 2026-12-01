@@ -100,6 +100,7 @@ Copy-Item .env.example .env
 | `YTDL_CACHE_TTL_SECONDS` / `YTDL_CACHE_MAX_ENTRIES` | `180` / `16` | 검색 결과 메모리 캐시 유지 시간과 개수 |
 | `YOUTUBE_CIRCUIT_BREAKER_SECONDS` | `1800` | 429·봇 확인 오류 뒤 새 YouTube 요청을 막는 시간 |
 | `STREAM_URL_MAX_AGE_SECONDS` | `900` | 이보다 오래 대기한 곡은 재생 직전에 스트림 주소를 새로 받음 |
+| `NEXT_STREAM_PREFETCH_LEAD_SECONDS` | `60` | 현재 곡이 끝나기 이만큼 전에 다음 곡 스트림 주소를 미리 받음. `0`이면 끔 |
 | `YOUTUBE_COOKIES_FILE` | 비어 있음 | 로그인이 필요한 콘텐츠용 `cookies.txt` |
 
 ### 대기열과 자동재생
@@ -216,7 +217,7 @@ https://www.youtube.com/playlist?list=...
   - 비로그인 응답은 노래 검색이 비어 있어 곡에서 수록 앨범을 직접 찾을 수 없으므로 위 규칙으로 추정합니다. YouTube Music 요청은 앨범 신청 한 번에 2번, 1위가 싱글이면 최대 5번입니다.
   - YouTube Music에서 고를 앨범이 없거나 조회가 실패하면 아래 재생목록 검색으로 넘어갑니다.
 - 재생목록 텍스트(그리고 앨범 조회 실패 시)는 YouTube 재생목록 검색의 첫 결과를 쓰며, 앨범은 검색어 뒤에 `full album`을 붙입니다. 둘 다 `MAX_BULK_TRACKS`곡까지 추가합니다.
-- 선택된 영상의 스트림은 실제 재생 직전에 준비합니다. 대기 중 `STREAM_URL_MAX_AGE_SECONDS`가 지난 곡도 재생 직전에 스트림 주소를 새로 받습니다.
+- 선택된 영상의 스트림은 현재 곡이 끝나기 `NEXT_STREAM_PREFETCH_LEAD_SECONDS` 전에 대기열 맨 앞 곡만 미리 준비해, 곡 사이에 yt-dlp를 기다리는 공백(약 2초)을 없앱니다. 미리 받지 못했거나 그사이 대기열이 바뀌었으면 재생 직전에 준비합니다. 대기 중 `STREAM_URL_MAX_AGE_SECONDS`가 지난 곡도 재생 직전에 스트림 주소를 새로 받습니다.
 
 ### 자동재생
 

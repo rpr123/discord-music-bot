@@ -814,21 +814,35 @@ def clamp_auto_count(count: int) -> int:
     return clamp_auto_count_with_limit(count, MAX_AUTO_TRACKS)
 
 
-async def resolve_track_stream(track: Track) -> None:
+async def resolve_track_stream(
+    track: Track,
+    *,
+    min_remaining_seconds: float = 0.0,
+    label: str = "audio stream resolve",
+    job_kind: YtdlJobKind = YtdlJobKind.PLAYBACK_STREAM,
+) -> None:
+    """Make sure ``track`` has a stream URL that stays usable for a while.
+
+    ``min_remaining_seconds`` treats a URL as stale when it would expire within
+    that many seconds, so a prefetch does not keep a URL that dies before use.
+    """
     stream_age = (
         time.monotonic() - track.stream_resolved_at
         if track.stream_resolved_at is not None
         else STREAM_URL_MAX_AGE_SECONDS
     )
-    if track.stream_url and stream_age < STREAM_URL_MAX_AGE_SECONDS:
+    if (
+        track.stream_url
+        and stream_age + max(0.0, min_remaining_seconds) < STREAM_URL_MAX_AGE_SECONDS
+    ):
         return
 
     invalidate_track_stream(track)
     info = await extract_ytdl_info(
         YTDL_OPTIONS,
         track.source_url,
-        "audio stream resolve",
-        job_kind=YtdlJobKind.PLAYBACK_STREAM,
+        label,
+        job_kind=job_kind,
         use_cache=False,
         minimum_interval_seconds=0.0,
     )

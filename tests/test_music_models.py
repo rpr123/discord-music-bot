@@ -180,6 +180,8 @@ class MusicModelTests(unittest.TestCase):
                 "pending_advance_generation",
                 "pending_advance_announce",
                 "noncritical_task",
+                "stream_prefetch_task",
+                "stream_prefetch_track",
                 "autoplay_task",
                 "lyrics_task",
                 "lyrics_message",

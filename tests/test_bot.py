@@ -10511,6 +10511,45 @@ class PlaybackSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         extract.assert_not_awaited()
 
+    async def test_stream_url_expiring_soon_is_refreshed_for_prefetch(self) -> None:
+        track = make_track("expiring")
+        track.stream_url = "https://example.test/old-audio"
+        track.stream_resolved_at = (
+            bot.time.monotonic() - music_extraction.STREAM_URL_MAX_AGE_SECONDS + 60
+        )
+        resolved = {
+            "title": "expiring",
+            "webpage_url": track.webpage_url,
+            "url": "https://example.test/new-audio",
+            "acodec": "opus",
+            "formats": [{}],
+        }
+
+        with patch.object(
+            music_extraction,
+            "extract_ytdl_info",
+            new=AsyncMock(return_value=resolved),
+        ) as extract:
+            await bot.resolve_track_stream(track)
+            extract.assert_not_awaited()
+
+            await bot.resolve_track_stream(
+                track,
+                min_remaining_seconds=120,
+                label="next stream prefetch",
+                job_kind=bot.YtdlJobKind.USER_REQUEST,
+            )
+
+        extract.assert_awaited_once_with(
+            music_extraction.YTDL_OPTIONS,
+            track.source_url,
+            "next stream prefetch",
+            job_kind=bot.YtdlJobKind.USER_REQUEST,
+            use_cache=False,
+            minimum_interval_seconds=0.0,
+        )
+        self.assertEqual(track.stream_url, "https://example.test/new-audio")
+
     async def test_stale_stream_url_is_refreshed(self) -> None:
         track = make_track("stale")
         track.stream_url = "https://example.test/old-audio"
@@ -10889,6 +10928,200 @@ class PlaybackSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state.current)
         self.assertEqual(list(state.queue), [])
         show_idle_panel.assert_awaited_once_with(guild_id, state)
+
+
+class NextStreamPrefetchTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self) -> None:
+        for state in bot.music_states.values():
+            bot.cancel_stream_prefetch(state)
+            bot.cancel_noncritical_tasks(state)
+            if state.advance_task and not state.advance_task.done():
+                state.advance_task.cancel()
+        await asyncio.sleep(0)
+        bot.music_states.clear()
+
+    def make_playing_state(self, guild_id: int) -> tuple:
+        state = bot.get_state(guild_id)
+        current = make_track("current")
+        current.duration = 200
+        upcoming = make_track("upcoming")
+        state.current = current
+        state.queue.append(upcoming)
+        return state, current, upcoming
+
+    async def test_prefetch_resolves_next_track_before_current_ends(self) -> None:
+        guild_id = 9101
+        state, current, upcoming = self.make_playing_state(guild_id)
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with (
+            patch.object(bot, "NEXT_STREAM_PREFETCH_LEAD_SECONDS", 60.0),
+            patch.object(bot.asyncio, "sleep", new=fake_sleep),
+            patch.object(bot, "resolve_track_stream", new=AsyncMock()) as resolve,
+        ):
+            task = bot.schedule_next_stream_prefetch(guild_id, current)
+            self.assertIs(state.stream_prefetch_task, task)
+            await task
+
+        self.assertEqual(sleeps, [140.0])
+        resolve.assert_awaited_once_with(
+            upcoming,
+            min_remaining_seconds=120.0,
+            label="next stream prefetch",
+            job_kind=bot.YtdlJobKind.USER_REQUEST,
+        )
+        self.assertIsNone(state.stream_prefetch_task)
+        self.assertIsNone(state.stream_prefetch_track)
+
+    async def test_prefetch_skips_when_current_track_changed(self) -> None:
+        guild_id = 9102
+        state, current, _ = self.make_playing_state(guild_id)
+
+        async def switch_track(seconds: float) -> None:
+            state.current = make_track("other")
+
+        with (
+            patch.object(bot.asyncio, "sleep", new=switch_track),
+            patch.object(bot, "resolve_track_stream", new=AsyncMock()) as resolve,
+        ):
+            await bot.schedule_next_stream_prefetch(guild_id, current)
+
+        resolve.assert_not_awaited()
+
+    async def test_prefetch_is_disabled_by_zero_lead(self) -> None:
+        guild_id = 9103
+        state, current, _ = self.make_playing_state(guild_id)
+
+        with patch.object(bot, "NEXT_STREAM_PREFETCH_LEAD_SECONDS", 0.0):
+            self.assertIsNone(bot.schedule_next_stream_prefetch(guild_id, current))
+
+        self.assertIsNone(state.stream_prefetch_task)
+
+    async def test_prefetch_failure_is_logged_and_cleared(self) -> None:
+        guild_id = 9104
+        state, current, upcoming = self.make_playing_state(guild_id)
+        current.duration = None
+
+        with (
+            patch.object(
+                bot,
+                "resolve_track_stream",
+                new=AsyncMock(side_effect=RuntimeError("blocked\nmore")),
+            ),
+            patch.object(bot.logger, "info") as log_info,
+        ):
+            await bot.schedule_next_stream_prefetch(guild_id, current)
+
+        log_info.assert_called_once_with(
+            "Next stream prefetch failed for %s: %s",
+            upcoming.title,
+            "blocked",
+        )
+        self.assertIsNone(state.stream_prefetch_task)
+        self.assertIsNone(state.stream_prefetch_track)
+
+    async def test_switch_waits_for_in_flight_prefetch_of_same_track(self) -> None:
+        guild_id = 9105
+        state, current, upcoming = self.make_playing_state(guild_id)
+        current.duration = None
+        release = asyncio.Event()
+
+        async def slow_resolve(track: bot.Track, **kwargs) -> None:
+            await release.wait()
+            track.stream_url = "https://example.test/prefetched"
+
+        with patch.object(bot, "resolve_track_stream", new=slow_resolve):
+            task = bot.schedule_next_stream_prefetch(guild_id, current)
+            await asyncio.sleep(0)
+            self.assertIs(state.stream_prefetch_track, upcoming)
+
+            waiter = asyncio.create_task(bot.wait_for_stream_prefetch(state, upcoming))
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+
+            other = make_track("other")
+            await asyncio.wait_for(bot.wait_for_stream_prefetch(state, other), 1)
+
+            release.set()
+            await asyncio.wait_for(waiter, 1)
+            await task
+
+        self.assertEqual(upcoming.stream_url, "https://example.test/prefetched")
+
+    async def test_switch_survives_cancelled_prefetch(self) -> None:
+        guild_id = 9106
+        state, current, upcoming = self.make_playing_state(guild_id)
+        current.duration = None
+
+        async def never_resolve(track: bot.Track, **kwargs) -> None:
+            await asyncio.Event().wait()
+
+        with patch.object(bot, "resolve_track_stream", new=never_resolve):
+            bot.schedule_next_stream_prefetch(guild_id, current)
+            await asyncio.sleep(0)
+            waiter = asyncio.create_task(bot.wait_for_stream_prefetch(state, upcoming))
+            await asyncio.sleep(0)
+            state.stream_prefetch_task.cancel()
+            await asyncio.wait_for(waiter, 1)
+
+        self.assertIsNone(waiter.exception())
+
+    async def test_stop_playback_cancels_prefetch(self) -> None:
+        guild_id = 9107
+        state, current, _ = self.make_playing_state(guild_id)
+
+        async def wait_forever(seconds: float) -> None:
+            await asyncio.Event().wait()
+
+        with patch.object(bot.asyncio, "sleep", new=wait_forever):
+            task = bot.schedule_next_stream_prefetch(guild_id, current)
+        await asyncio.sleep(0)
+
+        with patch.object(bot, "schedule_lyrics_message_cleanup"):
+            bot.stop_playback(state, guild_id)
+        await asyncio.gather(task, return_exceptions=True)
+
+        self.assertTrue(task.cancelled())
+        self.assertIsNone(state.stream_prefetch_task)
+
+    async def test_play_next_schedules_prefetch_after_start(self) -> None:
+        class FakeVoice:
+            playing = False
+
+            def is_connected(self) -> bool:
+                return True
+
+            def is_playing(self) -> bool:
+                return self.playing
+
+            def is_paused(self) -> bool:
+                return False
+
+            def play(self, source: object, *, after: object) -> None:
+                self.playing = True
+
+        guild_id = 9108
+        state = bot.get_state(guild_id)
+        state.voice = FakeVoice()
+        first = make_track("first")
+        first.stream_url = "https://example.test/first.opus"
+        first.audio_codec = "opus"
+        state.queue.extend([first, make_track("second")])
+
+        with (
+            patch.object(bot, "ffmpeg_is_available", return_value=True),
+            patch.object(bot, "resolve_track_stream", new=AsyncMock()),
+            patch.object(bot.discord, "FFmpegOpusAudio", return_value=MagicMock()),
+            patch.object(bot, "schedule_noncritical_tasks"),
+            patch.object(bot, "schedule_next_stream_prefetch") as schedule_prefetch,
+        ):
+            task, _ = bot.schedule_play_next(guild_id, announce=False)
+            await task
+
+        schedule_prefetch.assert_called_once_with(guild_id, first)
 
 
 class BotImportTests(unittest.TestCase):
