@@ -135,6 +135,20 @@ class ClassifyDropTests(unittest.TestCase):
             "unknown",
         )
 
+    def test_outage_in_continuous_pings_counts_as_lossy(self) -> None:
+        self.assertEqual(
+            self.classify(neutral_path={"longest_outage_seconds": 2.5}),
+            "network_path",
+        )
+        self.assertEqual(
+            self.classify(voice_path={"longest_outage_seconds": 1.0}),
+            "discord_voice_server",
+        )
+        self.assertEqual(
+            self.classify(neutral_path={"longest_outage_seconds": 0.5}),
+            "unknown",
+        )
+
     def test_clean_probes_are_unknown(self) -> None:
         self.assertEqual(self.classify(), "unknown")
         self.assertEqual(
@@ -160,15 +174,44 @@ class FakeVoice:
         return self.playing
 
 
+class FakeWatcher:
+    def __init__(self, host: str) -> None:
+        self.host = host
+        self.started = False
+        self.stopped = False
+        self._task = None
+        self.window = {"host": host, "sent": 120, "lost": 0, "longest_outage_seconds": 0.0}
+
+    def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    def peek_window(self) -> dict:
+        return dict(self.window)
+
+    def take_window(self) -> dict:
+        return dict(self.window)
+
+
 class VoiceHealthMonitorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.now = 1000.0
         self.voice = FakeVoice()
         self.events: list[tuple[str, dict]] = []
+        self.watchers: list[FakeWatcher] = []
+
+        def make_watcher(host: str) -> FakeWatcher:
+            watcher = FakeWatcher(host)
+            self.watchers.append(watcher)
+            return watcher
+
         self.monitor = diagnostics.VoiceHealthMonitor(
             lambda: [(42, self.voice)],
             clock=lambda: self.now,
             write=lambda event, **details: self.events.append((event, details)),
+            watcher_factory=make_watcher,
         )
 
     async def asyncSetUp(self) -> None:
@@ -179,6 +222,7 @@ class VoiceHealthMonitorTests(unittest.IsolatedAsyncioTestCase):
             patch.object(diagnostics, "ping_host", new=self.ping),
             patch.object(diagnostics, "fetch_discord_incidents", new=self.status),
             patch.object(diagnostics, "VOICE_HEALTH_PROBE_HOST", "10.0.0.1"),
+            patch.object(diagnostics, "VOICE_HEALTH_SAMPLE_SECONDS", 60.0),
         ]
         for active in self.patches:
             active.start()
@@ -287,8 +331,24 @@ class VoiceHealthMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(details["reconnected"])
         self.assertIsNone(details["reconnect_seconds"])
 
-    async def test_sample_records_path_latency_and_send_timing(self) -> None:
-        await self.monitor.sample_once()
+    async def take_sample(self) -> None:
+        await self.monitor.watch_once()
+        self.now += 60
+        await self.monitor.watch_once()
+
+    async def test_pings_start_with_playback_and_sample_after_a_full_window(self) -> None:
+        await self.monitor.watch_once()
+
+        self.assertEqual([w.host for w in self.watchers], ["10.0.0.1", "10.0.0.9"])
+        self.assertTrue(all(w.started for w in self.watchers))
+        self.assertEqual(self.events, [])
+
+        self.now += 30
+        await self.monitor.watch_once()
+        self.assertEqual(self.events, [])
+
+        self.now += 30
+        await self.monitor.watch_once()
 
         self.assertEqual(len(self.events), 1)
         event, details = self.events[0]
@@ -297,28 +357,50 @@ class VoiceHealthMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details["voice_latency_ms"], 12)
         self.assertIsNone(details["voice_average_latency_ms"])
         self.assertEqual(details["gateway_latency_ms"], 50)
-        self.assertEqual(details["voice_probe"]["host"], "10.0.0.9")
+        self.assertEqual(details["neutral_path"]["host"], "10.0.0.1")
+        self.assertEqual(details["voice_path"]["host"], "10.0.0.9")
         self.assertEqual(details["send_timing"], {"late_frames": 2})
         self.assertIn("load_1m", details["system"])
         self.assertEqual(self.monitor._last_sample["guild_id"], 42)
+        self.assertEqual(len(self.watchers), 2)
 
-    async def test_idle_voice_is_not_sampled(self) -> None:
+    async def test_pings_stop_when_playback_stops(self) -> None:
+        await self.monitor.watch_once()
         self.voice.playing = False
 
-        await self.monitor.sample_once()
+        await self.monitor.watch_once()
 
+        self.assertTrue(all(w.stopped for w in self.watchers))
+        self.assertIsNone(self.monitor._neutral_watcher)
+        self.assertIsNone(self.monitor._voice_watcher)
         self.assertEqual(self.events, [])
         self.ping.assert_not_awaited()
 
-    async def test_drop_record_carries_the_last_sample(self) -> None:
-        await self.monitor.sample_once()
+    async def test_new_voice_server_gets_a_new_watcher(self) -> None:
+        await self.monitor.watch_once()
+        self.voice._connection.endpoint_ip = "10.0.0.10"
+
+        await self.monitor.watch_once()
+
+        hosts = [w.host for w in self.watchers]
+        self.assertEqual(hosts, ["10.0.0.1", "10.0.0.9", "10.0.0.10"])
+        self.assertTrue(self.watchers[1].stopped)
+        self.assertFalse(self.watchers[0].stopped)
+
+    async def test_drop_record_carries_path_windows_and_last_sample(self) -> None:
+        await self.take_sample()
         self.events.clear()
+        self.watchers[0].window["longest_outage_seconds"] = 3.5
 
         self.log("discord.voice_state", "Disconnected from voice... Reconnecting in %.2fs.", 1.0)
         self.log("discord.voice_state", "Voice connection complete.")
         await self.finish_drops()
 
-        self.assertEqual(self.events[0][1]["last_sample"]["guild_id"], 42)
+        details = self.events[0][1]
+        self.assertEqual(details["last_sample"]["guild_id"], 42)
+        self.assertEqual(details["neutral_path"]["longest_outage_seconds"], 3.5)
+        self.assertEqual(details["voice_path"]["host"], "10.0.0.9")
+        self.assertEqual(details["hint"], "network_path")
 
 
 class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -335,7 +417,7 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
             if getattr(handler, "monitor", None) is monitor
         ]
         self.assertEqual(len(own_handlers()), 1)
-        sampler = monitor._sampler_task
+        sampler = monitor._watch_task
         # The bot runs with INFO logging; test runners may leave the root at WARNING.
         voice_logger = logging.getLogger("discord.voice_state")
         previous_level = voice_logger.level
@@ -361,6 +443,160 @@ class MonitorLifecycleTests(unittest.IsolatedAsyncioTestCase):
             monitor.start()
 
         self.assertIsNone(monitor._loop)
+
+
+def reply(epoch: float, seq: int, ms: float = 120.0) -> str:
+    return f"[{epoch:.6f}] 64 bytes from 10.0.0.1: icmp_seq={seq} ttl=59 time={ms} ms\n"
+
+
+def no_answer(epoch: float, seq: int) -> str:
+    return f"[{epoch:.6f}] no answer yet for icmp_seq={seq}\n"
+
+
+class PathWatcherParsingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.watcher = diagnostics.PathWatcher("10.0.0.1", interval=0.5)
+
+    def feed(self, *lines: str) -> None:
+        for line in lines:
+            self.watcher.feed_line(line)
+
+    def test_replies_only(self) -> None:
+        self.feed("PING 10.0.0.1 (10.0.0.1) 56(84) bytes of data.\n")
+        self.feed(reply(100.0, 1, 120.0), reply(100.5, 2, 130.0))
+
+        window = self.watcher.take_window()
+
+        self.assertEqual(window["sent"], 2)
+        self.assertEqual(window["lost"], 0)
+        self.assertEqual(window["loss_percent"], 0.0)
+        self.assertEqual(window["rtt_avg_ms"], 125.0)
+        self.assertEqual(window["rtt_max_ms"], 130.0)
+        self.assertEqual(window["outages"], 0)
+        self.assertEqual(window["longest_outage_seconds"], 0.0)
+        self.assertIsNone(window["longest_outage_started_at"])
+
+    def test_consecutive_losses_form_an_outage_with_its_start_time(self) -> None:
+        self.feed(reply(100.0, 1))
+        self.feed(*(no_answer(100.5 + 0.5 * n, 2 + n) for n in range(6)))
+        self.feed(reply(103.5, 8))
+        self.feed(no_answer(104.5, 9), reply(105.0, 10))
+
+        window = self.watcher.take_window()
+
+        self.assertEqual(window["sent"], 10)
+        self.assertEqual(window["lost"], 7)
+        self.assertEqual(window["outages"], 1)
+        self.assertEqual(window["longest_outage_seconds"], 3.0)
+        self.assertEqual(
+            window["longest_outage_started_at"],
+            diagnostics.epoch_to_local(100.0),
+        )
+
+    def test_late_reply_and_icmp_error_are_not_double_counted(self) -> None:
+        self.feed(
+            "[100.500000] From 10.0.0.254 icmp_seq=1 Destination Host Unreachable\n",
+            no_answer(100.5, 1),
+            reply(100.9, 1),
+            reply(101.0, 2),
+        )
+
+        window = self.watcher.take_window()
+
+        self.assertEqual(window["sent"], 2)
+        self.assertEqual(window["lost"], 1)
+        self.assertEqual(window["late_replies"], 1)
+
+    def test_outage_in_progress_carries_into_the_next_window(self) -> None:
+        self.feed(reply(100.0, 1), no_answer(100.5, 2), no_answer(101.0, 3), no_answer(101.5, 4))
+
+        first = self.watcher.take_window()
+        self.feed(no_answer(102.0, 5), reply(102.5, 6))
+        second = self.watcher.take_window()
+
+        self.assertEqual(first["outages"], 1)
+        self.assertEqual(first["longest_outage_seconds"], 1.5)
+        self.assertEqual(second["sent"], 2)
+        self.assertEqual(second["lost"], 1)
+        self.assertEqual(second["outages"], 1)
+        self.assertEqual(second["longest_outage_seconds"], 2.0)
+
+    def test_short_blip_is_not_an_outage(self) -> None:
+        self.feed(reply(100.0, 1), no_answer(100.5, 2), reply(101.0, 3))
+
+        window = self.watcher.take_window()
+
+        self.assertEqual(window["outages"], 0)
+        self.assertEqual(window["longest_outage_seconds"], 0.5)
+
+    def test_empty_window(self) -> None:
+        window = self.watcher.peek_window()
+
+        self.assertEqual(window["sent"], 0)
+        self.assertIsNone(window["loss_percent"])
+        self.assertNotIn("rtt_avg_ms", window)
+
+
+class FakePingProcess:
+    def __init__(self, lines: list[bytes], *, block: bool = False) -> None:
+        self.stdout = asyncio.StreamReader()
+        for line in lines:
+            self.stdout.feed_data(line)
+        if not block:
+            self.stdout.feed_eof()
+        self.returncode = None if block else 2
+        self.killed = False
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        self.stdout.feed_eof()
+
+    async def wait(self) -> int:
+        return self.returncode
+
+
+class PathWatcherProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streams_lines_and_kills_ping_on_stop(self) -> None:
+        process = FakePingProcess([reply(100.0, 1).encode()], block=True)
+        spawn = AsyncMock(return_value=process)
+        watcher = diagnostics.PathWatcher("10.0.0.1", interval=0.5, spawn=spawn)
+
+        watcher.start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await watcher.stop()
+
+        self.assertEqual(spawn.await_args.args[:6], ("ping", "-n", "-D", "-O", "-i", "0.5"))
+        self.assertEqual(spawn.await_args.args[6], "10.0.0.1")
+        self.assertEqual(watcher.peek_window()["sent"], 1)
+        self.assertTrue(process.killed)
+
+    async def test_exited_ping_is_reported_and_restarted(self) -> None:
+        processes = [FakePingProcess([]), FakePingProcess([], block=True)]
+        spawn = AsyncMock(side_effect=processes)
+        watcher = diagnostics.PathWatcher("10.0.0.1", spawn=spawn)
+
+        with patch.object(diagnostics, "PING_RESTART_SECONDS", 0):
+            watcher.start()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            window = watcher.take_window()
+            await watcher.stop()
+
+        self.assertEqual(spawn.await_count, 2)
+        self.assertEqual(window["error"], "ping exited with 2")
+
+    async def test_missing_ping_stops_the_watcher(self) -> None:
+        spawn = AsyncMock(side_effect=FileNotFoundError("ping"))
+        watcher = diagnostics.PathWatcher("10.0.0.1", spawn=spawn)
+
+        watcher.start()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        self.assertIn("ping unavailable", watcher.peek_window()["error"])
+        await watcher.stop()
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "uses the system ping")

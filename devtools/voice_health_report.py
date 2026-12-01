@@ -53,18 +53,64 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
 
 
-def probe_summary(samples: list[dict[str, Any]], key: str) -> str:
-    probes = [sample.get(key) or {} for sample in samples]
-    losses = [p["loss_percent"] for p in probes if isinstance(p.get("loss_percent"), (int, float))]
-    rtts = [p["rtt_avg_ms"] for p in probes if isinstance(p.get("rtt_avg_ms"), (int, float))]
-    if not losses:
+# A continuous-ping gap at least this long is listed as a path outage.
+OUTAGE_SECONDS = 1.0
+
+
+def path_summary(samples: list[dict[str, Any]], key: str) -> str:
+    windows = [sample.get(key) or {} for sample in samples]
+    windows = [w for w in windows if w.get("sent")]
+    if not windows:
         return f"{key}: no data"
-    lossy = sum(loss > 0 for loss in losses)
+    sent = sum(w["sent"] for w in windows)
+    lost = sum(w.get("lost") or 0 for w in windows)
+    if sent == lost:
+        return f"{key}: {sent} pings, no replies (host ignores ping)"
+    rtts = [w["rtt_avg_ms"] for w in windows if isinstance(w.get("rtt_avg_ms"), (int, float))]
+    outage_windows = sum(
+        (w.get("longest_outage_seconds") or 0) >= OUTAGE_SECONDS for w in windows
+    )
+    longest = max(windows, key=lambda w: w.get("longest_outage_seconds") or 0)
+    text = (
+        f"{key}: {sent} pings, {lost} lost ({100.0 * lost / sent:.2f}%), "
+        f"{outage_windows} minutes with an outage >= {OUTAGE_SECONDS:g}s"
+    )
+    if longest.get("longest_outage_seconds"):
+        text += (
+            f", longest {longest['longest_outage_seconds']}s "
+            f"at {longest.get('longest_outage_started_at')}"
+        )
+    if rtts:
+        text += (
+            f", rtt median {statistics.median(rtts):.1f} ms, "
+            f"p95 {percentile(rtts, 0.95):.1f} ms"
+        )
+    return text
+
+
+def path_outages(samples: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for sample in samples:
+        for key in ("neutral_path", "voice_path"):
+            window = sample.get(key) or {}
+            # A host that never answers has no outages worth listing.
+            if window.get("sent") and window.get("sent") == window.get("lost"):
+                continue
+            seconds = window.get("longest_outage_seconds") or 0
+            if seconds >= OUTAGE_SECONDS:
+                lines.append(
+                    f"  {window.get('longest_outage_started_at')} {key} "
+                    f"{seconds}s (outages in that minute: {window.get('outages')})"
+                )
+    return lines
+
+
+def format_path(window: dict[str, Any] | None) -> str:
+    if not window or not window.get("sent"):
+        return "-"
     return (
-        f"{key}: {len(losses)} probes, {lossy} with loss (max {max(losses):.0f}%), "
-        f"rtt median {statistics.median(rtts):.1f} ms, p95 {percentile(rtts, 0.95):.1f} ms"
-        if rtts
-        else f"{key}: {len(losses)} probes, {lossy} with loss, no replies"
+        f"{window.get('lost', 0)}/{window['sent']} lost "
+        f"max {window.get('longest_outage_seconds', 0)}s"
     )
 
 
@@ -88,6 +134,8 @@ def format_record(record: dict[str, Any]) -> str:
             f"reconnect={record.get('reconnect_seconds')}s "
             f"endpoint_changed={record.get('endpoint_changed')} "
             f"gateway_nearby={record.get('gateway_reconnected_nearby')} "
+            f"neutral_path=[{format_path(record.get('neutral_path'))}] "
+            f"voice_path=[{format_path(record.get('voice_path'))}] "
             f"neutral={format_probe(record.get('neutral_probe'))} "
             f"voice={format_probe(record.get('voice_probe'))} "
             f"incidents={len((record.get('discord_status') or {}).get('incidents') or [])} "
@@ -96,8 +144,8 @@ def format_record(record: dict[str, Any]) -> str:
     timing = record.get("send_timing") or {}
     system = record.get("system") or {}
     return (
-        f"{time_text} sample neutral={format_probe(record.get('neutral_probe'))} "
-        f"voice={format_probe(record.get('voice_probe'))} "
+        f"{time_text} sample neutral=[{format_path(record.get('neutral_path'))}] "
+        f"voice=[{format_path(record.get('voice_path'))}] "
         f"voice_hb={record.get('voice_latency_ms')}ms "
         f"late={timing.get('late_frames', '-')}(max {timing.get('max_late_ms', '-')}ms) "
         f"dry={timing.get('buffer_dry_events', '-')} "
@@ -113,8 +161,8 @@ def summarize(records: list[dict[str, Any]]) -> list[str]:
     lines = [
         f"{records[0]['_time']:%Y-%m-%d %H:%M} ~ {records[-1]['_time']:%Y-%m-%d %H:%M}: "
         f"{len(samples)} samples, {len(drops)} drops",
-        probe_summary(samples, "neutral_probe"),
-        probe_summary(samples, "voice_probe"),
+        path_summary(samples, "neutral_path"),
+        path_summary(samples, "voice_path"),
     ]
     timings = [s.get("send_timing") or {} for s in samples]
     late_samples = sum((t.get("late_frames") or 0) > 0 for t in timings)
@@ -127,6 +175,10 @@ def summarize(records: list[dict[str, Any]]) -> list[str]:
     steals = [value for value in steals if isinstance(value, (int, float))]
     if steals:
         lines.append(f"cpu steal: max {max(steals):.1f}%")
+    outages = path_outages(samples)
+    if outages:
+        lines.append(f"path outages >= {OUTAGE_SECONDS:g}s:")
+        lines.extend(outages)
     if drops:
         lines.append("drops:")
         lines.extend("  " + format_record(drop) for drop in drops)

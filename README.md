@@ -135,9 +135,10 @@ Copy-Item .env.example .env
 | `VOICE_HEALTH_LOG_ENABLED` | `true` | 음성 끊김 진단 JSONL 기록 |
 | `VOICE_HEALTH_LOG_FILE` | `logs/voice-health.jsonl` | 음성 진단 기록 파일 |
 | `VOICE_HEALTH_LOG_MAX_BYTES` / `VOICE_HEALTH_LOG_BACKUP_COUNT` | `5242880` / `3` | 음성 진단 기록 순환 크기와 보관 개수 |
-| `VOICE_HEALTH_SAMPLE_SECONDS` | `60` | 재생 중 경로 측정 간격. `0`이면 끊김 기록만 남김 |
+| `VOICE_HEALTH_SAMPLE_SECONDS` | `60` | 재생 중 경로 기록을 남기는 간격. `0`이면 연속 ping 없이 끊김 기록만 남김 |
+| `VOICE_HEALTH_PING_INTERVAL_SECONDS` | `0.5` | 재생 중 연속 ping 간격(최소 0.2) |
 | `VOICE_HEALTH_PROBE_HOST` | `168.126.63.1` | 음성 서버와 함께 ping할 Discord 밖 호스트(기본 KT 공개 DNS). 비우면 끔 |
-| `VOICE_HEALTH_PROBE_COUNT` | `10` | 측정마다 보내는 ping 수(0.2초 간격) |
+| `VOICE_HEALTH_PROBE_COUNT` | `10` | 끊긴 직후 따로 보내는 ping 수(0.2초 간격) |
 
 ### YouTube 인증과 차단
 
@@ -309,10 +310,10 @@ https://www.youtube.com/playlist?list=...
 
 재생이 끊긴 원인을 가르기 위한 기록을 `logs/voice-health.jsonl`에 남깁니다. `VOICE_HEALTH_LOG_ENABLED=false`로 끌 수 있고, 기록에 실패해도 재생에는 영향을 주지 않습니다. discord.py의 음성 INFO 로그를 읽으므로 `LOG_LEVEL`은 `INFO` 이하로 둡니다.
 
-- `voice_drop`: discord.py가 음성 연결이 끊겼다고 기록하면 남깁니다. close code, 재연결에 걸린 시간과 시도 횟수, 다시 붙은 음성 서버가 같은지, 앞뒤 60초 안에 메인 gateway도 재연결했는지, 끊긴 직후 음성 서버 IP와 `VOICE_HEALTH_PROBE_HOST`로 보낸 ping 결과, Discord 상태 페이지의 진행 중 장애, 서버 CPU·메모리, 직전 `voice_sample`을 담습니다. `hint`는 `discord_incident`(공식 장애 중), `bot_network`(메인 gateway도 끊김), `network_path`(Discord 밖 호스트도 손실), `discord_voice_server`(음성 서버만 손실), `unknown` 중 하나인 추정입니다.
-- `voice_sample`: 재생 중 `VOICE_HEALTH_SAMPLE_SECONDS`마다 같은 ping 측정, 음성·메인 gateway heartbeat 지연, 전송 스레드가 20ms 일정보다 늦은 프레임 수와 최대 지연(`send_timing`, 1초 넘는 공백은 일시정지·재연결로 따로 셉니다), 버퍼가 빈 횟수, CPU busy/steal을 남깁니다. 재연결 없이 지나가는 잔끊김은 이 기록에서 경로 손실이나 전송 지연으로 드러납니다.
+- `voice_drop`: discord.py가 음성 연결이 끊겼다고 기록하면 남깁니다. close code, 재연결에 걸린 시간과 시도 횟수, 다시 붙은 음성 서버가 같은지, 앞뒤 60초 안에 메인 gateway도 재연결했는지, 끊긴 직후 음성 서버 IP와 `VOICE_HEALTH_PROBE_HOST`로 보낸 ping 결과, Discord 상태 페이지의 진행 중 장애, 서버 CPU·메모리, 끊기기 직전까지의 연속 ping 기록(`neutral_path`, `voice_path`), 직전 `voice_sample`을 담습니다. `hint`는 `discord_incident`(공식 장애 중), `bot_network`(메인 gateway도 끊김), `network_path`(Discord 밖 호스트도 손실하거나 1초 이상 끊김), `discord_voice_server`(음성 서버만 손실), `unknown` 중 하나인 추정입니다.
+- `voice_sample`: 재생 중에는 음성 서버 IP와 `VOICE_HEALTH_PROBE_HOST`에 0.5초마다 ping을 계속 보내고, `VOICE_HEALTH_SAMPLE_SECONDS`마다 그동안의 손실 수, 1초 이상 연속으로 응답이 없던 구간 수, 가장 긴 구간의 길이와 시작 시각(`neutral_path`, `voice_path`)을 남깁니다. 같은 기록에 음성·메인 gateway heartbeat 지연, 전송 스레드가 20ms 일정보다 늦은 프레임 수와 최대 지연(`send_timing`, 1초 넘는 공백은 일시정지·재연결로 따로 셉니다), 버퍼가 빈 횟수, CPU busy/steal을 남깁니다. 재연결 없이 지나가는 잔끊김은 이 기록에서 경로 손실이나 전송 지연으로 드러납니다.
 
-음성 서버가 ping에 답하지 않는 경우도 있어, 평소 `voice_sample`에서도 응답이 없으면 그 값으로는 판단하지 않습니다.
+음성 서버가 ping에 답하지 않는 경우도 있어, 평소 `voice_sample`에서도 응답이 없으면 그 값으로는 판단하지 않습니다. 재생하지 않을 때는 ping을 멈춥니다.
 
 ```bash
 python devtools/voice_health_report.py                        # 전체 요약과 끊김 목록

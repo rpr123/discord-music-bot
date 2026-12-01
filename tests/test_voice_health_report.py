@@ -8,13 +8,28 @@ from pathlib import Path
 from devtools import voice_health_report as report
 
 
-def sample(timestamp: str, *, loss: float = 0.0, late: int = 0) -> dict:
+def sample(
+    timestamp: str,
+    *,
+    lost: int = 0,
+    outage: float = 0.0,
+    outage_at: str | None = None,
+    late: int = 0,
+) -> dict:
     return {
         "timestamp": timestamp,
         "event": "voice_sample",
         "voice_latency_ms": 9,
-        "neutral_probe": {"loss_percent": loss, "rtt_avg_ms": 122.0},
-        "voice_probe": {"loss_percent": 100.0},
+        "neutral_path": {
+            "host": "10.0.0.1",
+            "sent": 120,
+            "lost": lost,
+            "outages": 1 if outage >= 1 else 0,
+            "longest_outage_seconds": outage,
+            "longest_outage_started_at": outage_at,
+            "rtt_avg_ms": 122.0,
+        },
+        "voice_path": {"host": "10.0.0.9", "sent": 120, "lost": 120, "longest_outage_seconds": 60.0},
         "send_timing": {"late_frames": late, "max_late_ms": 80 if late else 0, "buffer_dry_events": 0},
         "system": {"busy_percent": 12.0, "steal_percent": 3.0},
     }
@@ -41,7 +56,13 @@ class VoiceHealthReportTests(unittest.TestCase):
         self.log = Path(directory.name) / "voice-health.jsonl"
         older = [sample("2026-12-03T21:30:00.000+09:00")]
         newer = [
-            sample("2026-12-03T21:40:00.000+09:00", loss=20.0, late=3),
+            sample(
+                "2026-12-03T21:40:00.000+09:00",
+                lost=7,
+                outage=3.0,
+                outage_at="2026-12-03T21:39:41.000+09:00",
+                late=3,
+            ),
             DROP,
             sample("2026-12-03T22:30:00.000+09:00"),
         ]
@@ -64,8 +85,15 @@ class VoiceHealthReportTests(unittest.TestCase):
         text = self.run_report()
 
         self.assertIn("3 samples, 1 drops", text)
-        self.assertIn("neutral_probe: 3 probes, 1 with loss (max 20%)", text)
-        self.assertIn("voice_probe: 3 probes, 3 with loss, no replies", text)
+        self.assertIn(
+            "neutral_path: 360 pings, 7 lost (1.94%), 1 minutes with an outage >= 1s, "
+            "longest 3.0s at 2026-12-03T21:39:41.000+09:00, rtt median 122.0 ms",
+            text,
+        )
+        self.assertIn("voice_path: 360 pings, no replies (host ignores ping)", text)
+        self.assertIn("path outages >= 1s:", text)
+        self.assertIn("2026-12-03T21:39:41.000+09:00 neutral_path 3.0s", text)
+        self.assertNotIn("voice_path 60.0s", text)
         self.assertIn("1 samples with late frames, max late 80 ms", text)
         self.assertIn("DROP code=1006 reconnect=2.1s", text)
         self.assertIn("voice=err", text)
@@ -75,7 +103,7 @@ class VoiceHealthReportTests(unittest.TestCase):
         lines = self.run_report("--around", "2026-12-03T21:42:00+09:00", "--minutes", "5").splitlines()
 
         self.assertEqual(len(lines), 2)
-        self.assertIn("sample neutral=20%/122ms", lines[0])
+        self.assertIn("sample neutral=[7/120 lost max 3.0s]", lines[0])
         self.assertIn("late=3(max 80ms)", lines[0])
         self.assertIn("DROP", lines[1])
 

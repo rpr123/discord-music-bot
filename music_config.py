@@ -124,6 +124,12 @@ VOICE_HEALTH_SAMPLE_SECONDS = parse_nonnegative_float_env("VOICE_HEALTH_SAMPLE_S
 # The default is KT's public DNS resolver in Korea; empty disables it.
 VOICE_HEALTH_PROBE_HOST = os.getenv("VOICE_HEALTH_PROBE_HOST", "168.126.63.1").strip()
 VOICE_HEALTH_PROBE_COUNT = parse_positive_int_env("VOICE_HEALTH_PROBE_COUNT", 10)
+# While audio plays, both hosts are pinged continuously at this interval so
+# outages of a few seconds between samples are not missed (unprivileged ping
+# allows 0.2 s and up).
+VOICE_HEALTH_PING_INTERVAL_SECONDS = max(
+    0.2, parse_nonnegative_float_env("VOICE_HEALTH_PING_INTERVAL_SECONDS", 0.5)
+)
 DISCORD_STATUS_INCIDENTS_URL = os.getenv(
     "DISCORD_STATUS_INCIDENTS_URL",
     "https://discordstatus.com/api/v2/incidents/unresolved.json",

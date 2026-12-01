@@ -35,6 +35,7 @@ from music_config import (
     VOICE_HEALTH_LOG_ENABLED,
     VOICE_HEALTH_LOG_FILE,
     VOICE_HEALTH_LOG_MAX_BYTES,
+    VOICE_HEALTH_PING_INTERVAL_SECONDS,
     VOICE_HEALTH_PROBE_COUNT,
     VOICE_HEALTH_PROBE_HOST,
     VOICE_HEALTH_SAMPLE_SECONDS,
@@ -44,6 +45,12 @@ from music_config import (
 
 # How long a drop record waits for the reconnect before it is written anyway.
 DROP_RECONNECT_WAIT_SECONDS = 30.0
+# How often the monitor checks whether audio is playing to start or stop pings.
+WATCH_TICK_SECONDS = 5.0
+# Consecutive unanswered pings spanning this long count as a path outage.
+PATH_OUTAGE_SECONDS = 1.0
+# A ping process that exits (no route, DNS failure) is restarted after this.
+PING_RESTART_SECONDS = 5.0
 # A main gateway reconnect this close to a voice drop counts as simultaneous.
 GATEWAY_EVENT_WINDOW_SECONDS = 60.0
 # Packet loss at or above this percentage is treated as a lossy path.
@@ -54,6 +61,11 @@ STATUS_REQUEST_TIMEOUT_SECONDS = 5.0
 
 _PING_PACKETS = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
 _PING_RTT = re.compile(r"= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms")
+# Lines of `ping -n -D -O`: a reply, a reply that never came, or an ICMP error.
+_PING_REPLY_LINE = re.compile(r"^\[(\d+(?:\.\d+)?)\] .*icmp_seq=(\d+) .*time=([\d.]+) ms")
+_PING_LOST_LINE = re.compile(
+    r"^\[(\d+(?:\.\d+)?)\] (?:no answer yet for icmp_seq=(\d+)|From .*icmp_seq=(\d+) )"
+)
 
 
 def local_timestamp() -> str:
@@ -160,6 +172,167 @@ async def ping_host(host: str, count: int = VOICE_HEALTH_PROBE_COUNT) -> dict[st
     return parse_ping_output(host, output.decode("utf-8", "replace"))
 
 
+def epoch_to_local(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="milliseconds")
+
+
+class PathWatcher:
+    """Pings one host continuously and keeps loss and outage stats per window.
+
+    A short probe every minute only sees a few percent of the time; this
+    catches outages of a few seconds whenever they happen.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        interval: float = VOICE_HEALTH_PING_INTERVAL_SECONDS,
+        spawn: Callable[..., Any] = asyncio.create_subprocess_exec,
+    ) -> None:
+        self.host = host
+        self.interval = interval
+        self._spawn = spawn
+        self._task: asyncio.Task[None] | None = None
+        self._error: str | None = None
+        # Sequence numbers already counted as lost, to ignore duplicates and
+        # to recognise replies that arrive after ping gave up on them.
+        self._lost_seqs: dict[int, None] = {}
+        self._streak = 0
+        self._streak_started_at: float | None = None
+        self._reset_window()
+
+    def _reset_window(self) -> None:
+        self._sent = 0
+        self._lost = 0
+        self._late_replies = 0
+        self._rtts: list[float] = []
+        self._outages = 0
+        self._longest_streak = 0
+        self._longest_started_at: float | None = None
+
+    # -- process ------------------------------------------------------------
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                process = await self._spawn(
+                    "ping",
+                    "-n",
+                    "-D",
+                    "-O",
+                    "-i",
+                    str(self.interval),
+                    self.host,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+            except OSError as error:
+                self._error = f"ping unavailable: {error}"[:200]
+                return
+            try:
+                while line := await process.stdout.readline():
+                    self.feed_line(line.decode("utf-8", "replace"))
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+            self._error = f"ping exited with {process.returncode}"
+            await asyncio.sleep(PING_RESTART_SECONDS)
+
+    # -- parsing ------------------------------------------------------------
+
+    def feed_line(self, line: str) -> None:
+        reply = _PING_REPLY_LINE.match(line)
+        if reply is not None:
+            seq = int(reply.group(2))
+            if seq in self._lost_seqs:
+                # It came back, but too late to have been useful audio-wise.
+                self._late_replies += 1
+                return
+            self._sent += 1
+            self._rtts.append(float(reply.group(3)))
+            self._end_streak()
+            return
+        lost = _PING_LOST_LINE.match(line)
+        if lost is None:
+            return
+        seq = int(lost.group(2) or lost.group(3))
+        if seq in self._lost_seqs:
+            return
+        self._lost_seqs[seq] = None
+        if len(self._lost_seqs) > 256:
+            self._lost_seqs.pop(next(iter(self._lost_seqs)))
+        self._sent += 1
+        self._lost += 1
+        if self._streak == 0:
+            # "no answer yet" is printed when the next ping goes out.
+            self._streak_started_at = float(lost.group(1)) - self.interval
+        self._streak += 1
+
+    def _end_streak(self) -> None:
+        if self._streak:
+            self._note_streak()
+            if self._streak * self.interval >= PATH_OUTAGE_SECONDS:
+                self._outages += 1
+        self._streak = 0
+        self._streak_started_at = None
+
+    def _note_streak(self) -> None:
+        if self._streak > self._longest_streak:
+            self._longest_streak = self._streak
+            self._longest_started_at = self._streak_started_at
+
+    # -- windows ------------------------------------------------------------
+
+    def peek_window(self) -> dict[str, Any]:
+        longest_streak = self._longest_streak
+        longest_started_at = self._longest_started_at
+        if self._streak > longest_streak:
+            longest_streak = self._streak
+            longest_started_at = self._streak_started_at
+        ongoing_outage = self._streak * self.interval >= PATH_OUTAGE_SECONDS
+        window: dict[str, Any] = {
+            "host": self.host,
+            "sent": self._sent,
+            "lost": self._lost,
+            "loss_percent": (
+                round(100.0 * self._lost / self._sent, 1) if self._sent else None
+            ),
+            "late_replies": self._late_replies,
+            "outages": self._outages + (1 if ongoing_outage else 0),
+            "longest_outage_seconds": round(longest_streak * self.interval, 1),
+            "longest_outage_started_at": (
+                epoch_to_local(longest_started_at)
+                if longest_streak and longest_started_at is not None
+                else None
+            ),
+        }
+        if self._rtts:
+            window["rtt_avg_ms"] = round(sum(self._rtts) / len(self._rtts), 1)
+            window["rtt_max_ms"] = max(self._rtts)
+        if self._error:
+            window["error"] = self._error
+        return window
+
+    def take_window(self) -> dict[str, Any]:
+        """Stats since the last call; an outage still in progress carries over."""
+        window = self.peek_window()
+        self._reset_window()
+        self._error = None
+        return window
+
+
 def parse_unresolved_incidents(payload: dict[str, Any]) -> list[dict[str, Any]]:
     incidents = []
     for incident in payload.get("incidents") or []:
@@ -263,6 +436,18 @@ def probe_loss(probe: dict[str, Any] | None) -> float | None:
     return float(loss) if isinstance(loss, (int, float)) else None
 
 
+def path_looks_lossy(
+    probe: dict[str, Any] | None,
+    window: dict[str, Any] | None,
+) -> bool:
+    """Lossy right after the drop, or an outage in the continuous pings."""
+    loss = probe_loss(probe)
+    if loss is not None and loss >= LOSSY_PATH_PERCENT:
+        return True
+    outage = (window or {}).get("longest_outage_seconds")
+    return isinstance(outage, (int, float)) and outage >= PATH_OUTAGE_SECONDS
+
+
 def classify_drop(
     *,
     incidents: dict[str, Any] | None,
@@ -270,24 +455,20 @@ def classify_drop(
     neutral_probe: dict[str, Any] | None,
     voice_probe: dict[str, Any] | None,
     voice_probe_baseline: dict[str, Any] | None,
+    neutral_path: dict[str, Any] | None = None,
+    voice_path: dict[str, Any] | None = None,
 ) -> str:
     """A best guess for the drop's cause; the raw fields stay in the record."""
     if incidents and incidents.get("incidents"):
         return "discord_incident"
     if gateway_reconnected:
         return "bot_network"
-    neutral_loss = probe_loss(neutral_probe)
-    if neutral_loss is not None and neutral_loss >= LOSSY_PATH_PERCENT:
+    if path_looks_lossy(neutral_probe, neutral_path):
         return "network_path"
-    voice_loss = probe_loss(voice_probe)
     baseline_loss = probe_loss(voice_probe_baseline)
     # A voice server that never answers ping says nothing about this drop.
     voice_ip_answers_ping = baseline_loss is not None and baseline_loss < 100.0
-    if (
-        voice_ip_answers_ping
-        and voice_loss is not None
-        and voice_loss >= LOSSY_PATH_PERCENT
-    ):
+    if voice_ip_answers_ping and path_looks_lossy(voice_probe, voice_path):
         return "discord_voice_server"
     return "unknown"
 
@@ -331,7 +512,7 @@ class _DiscordLogHandler(logging.Handler):
 
 
 class VoiceHealthMonitor:
-    """Watches discord.py's voice logs and samples the voice path while playing."""
+    """Watches discord.py's voice logs and the voice path while audio plays."""
 
     def __init__(
         self,
@@ -339,19 +520,24 @@ class VoiceHealthMonitor:
         *,
         clock: Callable[[], float] = time.monotonic,
         write: Callable[..., None] = write_voice_health_event,
+        watcher_factory: Callable[[str], PathWatcher] = PathWatcher,
     ) -> None:
         self._voices = voices
         self._clock = clock
         self._write = write
+        self._watcher_factory = watcher_factory
         self._log_handler: _DiscordLogHandler | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._sampler_task: asyncio.Task[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
         self._drop_tasks: set[asyncio.Task[None]] = set()
         self._pending_drop: PendingDrop | None = None
         self._endpoint: str | None = None
         self._voice_ip: str | None = None
         self._gateway_events: list[float] = []
         self._last_sample: dict[str, Any] | None = None
+        self._last_sample_at: float | None = None
+        self._neutral_watcher: PathWatcher | None = None
+        self._voice_watcher: PathWatcher | None = None
         self._cpu_times = read_proc_stat_cpu()
 
     # -- lifecycle ----------------------------------------------------------
@@ -368,7 +554,7 @@ class VoiceHealthMonitor:
         self._log_handler = _DiscordLogHandler(self)
         logging.getLogger("discord").addHandler(self._log_handler)
         if VOICE_HEALTH_SAMPLE_SECONDS > 0:
-            self._sampler_task = asyncio.create_task(self._sample_forever())
+            self._watch_task = asyncio.create_task(self._watch_forever())
 
     async def stop(self) -> None:
         loop = self._loop
@@ -381,10 +567,22 @@ class VoiceHealthMonitor:
         if self._log_handler is not None:
             logging.getLogger("discord").removeHandler(self._log_handler)
             self._log_handler = None
-        tasks = [task for task in (self._sampler_task, *self._drop_tasks) if task]
-        self._sampler_task = None
+        watchers = [w for w in (self._neutral_watcher, self._voice_watcher) if w]
+        tasks = [
+            task
+            for task in (
+                self._watch_task,
+                *self._drop_tasks,
+                *(watcher._task for watcher in watchers),
+            )
+            if task is not None
+        ]
+        self._watch_task = None
         self._drop_tasks.clear()
         self._pending_drop = None
+        self._neutral_watcher = None
+        self._voice_watcher = None
+        self._last_sample_at = None
         loop, self._loop = self._loop, None
         if loop is None or loop.is_closed():
             return []
@@ -475,6 +673,9 @@ class VoiceHealthMonitor:
     async def _record_drop(self, pending: PendingDrop) -> None:
         reconnect_wait = asyncio.create_task(pending.reconnected.wait())
         try:
+            # The continuous pings show the minutes up to the drop.
+            neutral_path = self._peek(self._neutral_watcher)
+            voice_path = self._peek(self._voice_watcher)
             # Probe right away; the path state matters most near the drop.
             neutral_probe, voice_probe, incidents = await asyncio.gather(
                 self._probe_neutral(),
@@ -489,7 +690,7 @@ class VoiceHealthMonitor:
                 abs(event - pending.started_at) <= GATEWAY_EVENT_WINDOW_SECONDS
                 for event in self._gateway_events
             )
-            baseline = (pending.last_sample or {}).get("voice_probe")
+            baseline = (pending.last_sample or {}).get("voice_path")
             reconnect_seconds = (
                 round(pending.reconnected_at - pending.started_at, 2)
                 if pending.reconnected_at is not None
@@ -510,6 +711,8 @@ class VoiceHealthMonitor:
                     and pending.endpoint_after != pending.endpoint_before
                 ),
                 gateway_reconnected_nearby=gateway_reconnected,
+                neutral_path=neutral_path,
+                voice_path=voice_path,
                 neutral_probe=neutral_probe,
                 voice_probe=voice_probe,
                 discord_status=incidents,
@@ -521,6 +724,8 @@ class VoiceHealthMonitor:
                     neutral_probe=neutral_probe,
                     voice_probe=voice_probe,
                     voice_probe_baseline=baseline,
+                    neutral_path=neutral_path,
+                    voice_path=voice_path,
                 ),
             )
         except asyncio.CancelledError:
@@ -532,7 +737,7 @@ class VoiceHealthMonitor:
             if self._pending_drop is pending:
                 self._pending_drop = None
 
-    # -- periodic samples ---------------------------------------------------
+    # -- continuous path watching and samples ------------------------------
 
     async def _probe_neutral(self) -> dict[str, Any] | None:
         if not VOICE_HEALTH_PROBE_HOST:
@@ -544,6 +749,14 @@ class VoiceHealthMonitor:
             return None
         return await ping_host(voice_ip)
 
+    @staticmethod
+    def _peek(watcher: PathWatcher | None) -> dict[str, Any] | None:
+        return watcher.peek_window() if watcher is not None else None
+
+    @staticmethod
+    def _take(watcher: PathWatcher | None) -> dict[str, Any] | None:
+        return watcher.take_window() if watcher is not None else None
+
     def _system_snapshot(self) -> dict[str, Any]:
         cpu_times = read_proc_stat_cpu()
         snapshot: dict[str, Any] = cpu_percentages(self._cpu_times, cpu_times)
@@ -552,27 +765,71 @@ class VoiceHealthMonitor:
         snapshot["mem_available_mb"] = read_mem_available_mb()
         return snapshot
 
-    async def _sample_forever(self) -> None:
+    def _playing_voices(self) -> list[tuple[int, Any]]:
+        return [
+            (guild_id, voice)
+            for guild_id, voice in self._voices()
+            if voice.is_connected() and voice.is_playing()
+        ]
+
+    async def _watch_forever(self) -> None:
         while True:
-            await asyncio.sleep(VOICE_HEALTH_SAMPLE_SECONDS)
+            await asyncio.sleep(WATCH_TICK_SECONDS)
             try:
-                await self.sample_once()
+                await self.watch_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.warning("Could not sample voice health", exc_info=True)
 
-    async def sample_once(self) -> None:
-        for guild_id, voice in list(self._voices()):
-            if not voice.is_connected() or not voice.is_playing():
-                continue
-            voice_ip = voice_endpoint_ip(voice)
-            if voice_ip:
-                self._voice_ip = voice_ip
-            neutral_probe, voice_probe = await asyncio.gather(
-                self._probe_neutral(),
-                self._probe_voice(voice_ip),
-            )
+    async def watch_once(self) -> None:
+        """Keep pings running only while audio plays, and sample on schedule."""
+        playing = self._playing_voices()
+        if not playing:
+            await self._stop_watchers()
+            self._last_sample_at = None
+            return
+        voice_ip = next(
+            (ip for _, voice in playing if (ip := voice_endpoint_ip(voice))),
+            None,
+        )
+        if voice_ip:
+            self._voice_ip = voice_ip
+        await self._ensure_watchers(voice_ip)
+        now = self._clock()
+        if self._last_sample_at is None:
+            # The first window starts with the pings; sample a full one later.
+            self._last_sample_at = now
+            return
+        if now - self._last_sample_at >= VOICE_HEALTH_SAMPLE_SECONDS:
+            self._last_sample_at = now
+            self.sample(playing)
+
+    async def _ensure_watchers(self, voice_ip: str | None) -> None:
+        if VOICE_HEALTH_PROBE_HOST and self._neutral_watcher is None:
+            self._neutral_watcher = self._watcher_factory(VOICE_HEALTH_PROBE_HOST)
+            self._neutral_watcher.start()
+        current = self._voice_watcher
+        if current is not None and current.host != voice_ip:
+            # The voice server changed; its old stats no longer apply.
+            self._voice_watcher = None
+            await current.stop()
+        if voice_ip and self._voice_watcher is None:
+            self._voice_watcher = self._watcher_factory(voice_ip)
+            self._voice_watcher.start()
+
+    async def _stop_watchers(self) -> None:
+        watchers = [w for w in (self._neutral_watcher, self._voice_watcher) if w]
+        self._neutral_watcher = None
+        self._voice_watcher = None
+        for watcher in watchers:
+            await watcher.stop()
+
+    def sample(self, playing: list[tuple[int, Any]]) -> None:
+        neutral_path = self._take(self._neutral_watcher)
+        voice_path = self._take(self._voice_watcher)
+        system = self._system_snapshot()
+        for guild_id, voice in playing:
             source = getattr(voice, "source", None)
             take_stats = getattr(source, "take_timing_stats", None)
             sample = {
@@ -581,10 +838,10 @@ class VoiceHealthMonitor:
                 "voice_latency_ms": finite_ms(voice.latency),
                 "voice_average_latency_ms": finite_ms(voice.average_latency),
                 "gateway_latency_ms": finite_ms(getattr(voice.client, "latency", None)),
-                "neutral_probe": neutral_probe,
-                "voice_probe": voice_probe,
+                "neutral_path": neutral_path,
+                "voice_path": voice_path,
                 "send_timing": take_stats() if callable(take_stats) else None,
-                "system": self._system_snapshot(),
+                "system": system,
             }
             self._last_sample = {"timestamp": local_timestamp(), **sample}
             self._write("voice_sample", **sample)

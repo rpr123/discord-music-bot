@@ -40,7 +40,7 @@ Production supporting module들은 더 낮은 수준의 supporting module을 단
 | `music_egress.py` | YouTube 경로(서버 직접 → wireproxy WARP 프록시들) 선택, 차단된 경로 건너뛰기·재연결, wireproxy 프로세스 수명, 프록시 경유 FFmpeg source |
 | `music_extraction.py` | yt-dlp 조회 wrapper, YouTube Music client·cache·rate limit, 곡·앨범·재생목록·Radio 추출과 재생 직전 stream resolve, 보조 network slot과 그 operation/worker task 수명 |
 | `music_audio_buffer.py` | FFmpeg Opus source를 별도 thread로 미리 읽어 두고 20ms 간격으로 내보내며, 버퍼가 비면 무음으로 기다렸다가 이어서 재생, 전송 지연·버퍼 고갈 횟수 집계 |
-| `music_voice_diagnostics.py` | discord.py 음성 로그로 끊김·재연결을 감지하고 ping·Discord 상태·gateway·서버 부하와 재생 중 경로 측정을 `voice-health.jsonl`에 기록 |
+| `music_voice_diagnostics.py` | discord.py 음성 로그로 끊김·재연결을 감지하고 ping·Discord 상태·gateway·서버 부하와 재생 중 연속 ping 경로 측정을 `voice-health.jsonl`에 기록 |
 | `ytdl_worker.py` | 격리 subprocess에서 `yt_dlp.YoutubeDL.extract_info`를 실행하고 JSON 결과 또는 오류 반환 |
 | `music_autoplay_policy.py` | 최근곡 TTL/history, current·queue·recent 중복 제외, 후보 선택·pool 관리, seed·refill·retry 정책 |
 | `music_autoplay_logging.py` | 검색·선택 JSONL 기록, 용량 제한 순환 파일과 공개 곡 메타데이터 요약 |
