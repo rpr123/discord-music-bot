@@ -107,6 +107,27 @@ AUTOPLAY_LOG_FILE = resolve_project_path(
 )
 AUTOPLAY_LOG_MAX_BYTES = parse_positive_int_env("AUTOPLAY_LOG_MAX_BYTES", 5 * 1024 * 1024)
 AUTOPLAY_LOG_BACKUP_COUNT = parse_positive_int_env("AUTOPLAY_LOG_BACKUP_COUNT", 3)
+VOICE_HEALTH_LOG_ENABLED = os.getenv("VOICE_HEALTH_LOG_ENABLED", "true").lower() not in {
+    "0", "false", "no", "off",
+}
+VOICE_HEALTH_LOG_FILE = resolve_project_path(
+    os.getenv("VOICE_HEALTH_LOG_FILE", "logs/voice-health.jsonl")
+)
+VOICE_HEALTH_LOG_MAX_BYTES = parse_positive_int_env(
+    "VOICE_HEALTH_LOG_MAX_BYTES", 5 * 1024 * 1024
+)
+VOICE_HEALTH_LOG_BACKUP_COUNT = parse_positive_int_env("VOICE_HEALTH_LOG_BACKUP_COUNT", 3)
+# Seconds between path samples while audio is playing; 0 keeps only drop events.
+VOICE_HEALTH_SAMPLE_SECONDS = parse_nonnegative_float_env("VOICE_HEALTH_SAMPLE_SECONDS", 60.0)
+# A host outside Discord near the voice region, pinged next to the voice server
+# so a lossy network path can be told apart from a voice server problem.
+# The default is KT's public DNS resolver in Korea; empty disables it.
+VOICE_HEALTH_PROBE_HOST = os.getenv("VOICE_HEALTH_PROBE_HOST", "168.126.63.1").strip()
+VOICE_HEALTH_PROBE_COUNT = parse_positive_int_env("VOICE_HEALTH_PROBE_COUNT", 10)
+DISCORD_STATUS_INCIDENTS_URL = os.getenv(
+    "DISCORD_STATUS_INCIDENTS_URL",
+    "https://discordstatus.com/api/v2/incidents/unresolved.json",
+)
 AUTOPLAY_HISTORY_TTL_SECONDS = parse_positive_int_env(
     "AUTOPLAY_HISTORY_TTL_SECONDS", 12 * 60 * 60
 )

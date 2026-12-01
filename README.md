@@ -132,6 +132,12 @@ Copy-Item .env.example .env
 | `AUTOPLAY_LOG_ENABLED` | `true` | 자동재생 검색·선택 JSONL 기록 |
 | `AUTOPLAY_LOG_FILE` | `logs/autoplay.jsonl` | 자동재생 기록 파일 |
 | `AUTOPLAY_LOG_MAX_BYTES` / `AUTOPLAY_LOG_BACKUP_COUNT` | `5242880` / `3` | 기록 파일 순환 크기(5 MiB)와 보관 개수 |
+| `VOICE_HEALTH_LOG_ENABLED` | `true` | 음성 끊김 진단 JSONL 기록 |
+| `VOICE_HEALTH_LOG_FILE` | `logs/voice-health.jsonl` | 음성 진단 기록 파일 |
+| `VOICE_HEALTH_LOG_MAX_BYTES` / `VOICE_HEALTH_LOG_BACKUP_COUNT` | `5242880` / `3` | 음성 진단 기록 순환 크기와 보관 개수 |
+| `VOICE_HEALTH_SAMPLE_SECONDS` | `60` | 재생 중 경로 측정 간격. `0`이면 끊김 기록만 남김 |
+| `VOICE_HEALTH_PROBE_HOST` | `168.126.63.1` | 음성 서버와 함께 ping할 Discord 밖 호스트(기본 KT 공개 DNS). 비우면 끔 |
+| `VOICE_HEALTH_PROBE_COUNT` | `10` | 측정마다 보내는 ping 수(0.2초 간격) |
 
 ### YouTube 인증과 차단
 
@@ -298,6 +304,22 @@ https://www.youtube.com/playlist?list=...
 - `search_failed`: 백그라운드 검색 오류 종류와 다음 재시도 대기 시간.
 
 점수를 조정할 때는 `selection`에서 선택된 곡과 밀린 후보를 비교하고, 같은 `search_id`의 `search_results`에서 제목·길이·채널·방송 상태·스타일을 확인하면 됩니다. `schema_version`과 `policy_version`도 기록합니다. 이 로그는 대기열 선택 기록이며 실제 청취 완료 기록은 아닙니다. 요청자 정보, 인증 정보와 재생용 스트림 URL은 저장하지 않으며, 파일 기록에 실패해도 재생을 중단하지 않습니다.
+
+### 음성 끊김 진단 로그
+
+재생이 끊긴 원인을 가르기 위한 기록을 `logs/voice-health.jsonl`에 남깁니다. `VOICE_HEALTH_LOG_ENABLED=false`로 끌 수 있고, 기록에 실패해도 재생에는 영향을 주지 않습니다. discord.py의 음성 INFO 로그를 읽으므로 `LOG_LEVEL`은 `INFO` 이하로 둡니다.
+
+- `voice_drop`: discord.py가 음성 연결이 끊겼다고 기록하면 남깁니다. close code, 재연결에 걸린 시간과 시도 횟수, 다시 붙은 음성 서버가 같은지, 앞뒤 60초 안에 메인 gateway도 재연결했는지, 끊긴 직후 음성 서버 IP와 `VOICE_HEALTH_PROBE_HOST`로 보낸 ping 결과, Discord 상태 페이지의 진행 중 장애, 서버 CPU·메모리, 직전 `voice_sample`을 담습니다. `hint`는 `discord_incident`(공식 장애 중), `bot_network`(메인 gateway도 끊김), `network_path`(Discord 밖 호스트도 손실), `discord_voice_server`(음성 서버만 손실), `unknown` 중 하나인 추정입니다.
+- `voice_sample`: 재생 중 `VOICE_HEALTH_SAMPLE_SECONDS`마다 같은 ping 측정, 음성·메인 gateway heartbeat 지연, 전송 스레드가 20ms 일정보다 늦은 프레임 수와 최대 지연(`send_timing`, 1초 넘는 공백은 일시정지·재연결로 따로 셉니다), 버퍼가 빈 횟수, CPU busy/steal을 남깁니다. 재연결 없이 지나가는 잔끊김은 이 기록에서 경로 손실이나 전송 지연으로 드러납니다.
+
+음성 서버가 ping에 답하지 않는 경우도 있어, 평소 `voice_sample`에서도 응답이 없으면 그 값으로는 판단하지 않습니다.
+
+```bash
+python devtools/voice_health_report.py                        # 전체 요약과 끊김 목록
+python devtools/voice_health_report.py --around "2026-12-03 21:40" --minutes 5
+```
+
+`--around`에는 끊김을 들은 서버 기준 현지 시각을 넣습니다. 같은 채널의 사람들도 동시에 끊겼다면 Discord 음성 서버 쪽, 봇 소리만 끊겼다면 봇 → Discord 구간을 먼저 보면 됩니다.
 
 ## 개발 및 검증
 

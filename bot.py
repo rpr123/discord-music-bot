@@ -123,6 +123,7 @@ from music_config import (
     set_music_channel,
 )
 from music_egress import ProxiedFFmpegOpusAudio
+from music_voice_diagnostics import VoiceHealthMonitor
 from music_ytdl import (
     YouTubeCircuitOpenError,
     YtdlJobKind,
@@ -373,6 +374,7 @@ class MusicBot(commands.Bot):
             try:
                 try:
                     try:
+                        await voice_health_monitor.stop()
                         await cancel_music_background_tasks_for_shutdown()
                     finally:
                         await shutdown_voice_operations()
@@ -398,6 +400,13 @@ class MusicBot(commands.Bot):
 
 bot = MusicBot(command_prefix="!", intents=intents)
 music_states: dict[int, GuildMusicState] = {}
+voice_health_monitor = VoiceHealthMonitor(
+    lambda: [
+        (guild_id, state.voice)
+        for guild_id, state in music_states.items()
+        if state.voice is not None
+    ]
+)
 startup_initialization_lock = asyncio.Lock()
 startup_initialized = False
 commands_synced = False
@@ -3767,6 +3776,7 @@ async def on_ready() -> None:
                     "or add ffmpeg to PATH."
                 )
             await restore_control_panels()
+            voice_health_monitor.start()
             startup_initialized = True
 
         if commands_synced:

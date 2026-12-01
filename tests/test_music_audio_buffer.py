@@ -143,6 +143,49 @@ class BufferedOpusAudioTests(unittest.TestCase):
         # No burst of missed frames: one immediate frame, then 20 ms steps.
         self.assertEqual(self.clock.sleeps, [frame] * 3)
 
+    def test_timing_stats_count_stalls_apart_from_long_gaps(self) -> None:
+        self.audio.read()
+        self.inner.push(*frames(200))
+        self.wait_until(lambda: self.buffered() >= 150)
+        self.read_frames(3)
+
+        self.clock.now += 0.3
+        self.read_frames(2)
+        self.clock.now += 0.1
+        self.audio.read()
+        # A pause or voice reconnect, not a send-thread stall.
+        self.clock.now += 5.0
+        self.audio.read()
+
+        stats = self.audio.take_timing_stats()
+        self.assertEqual(stats["late_frames"], 2)
+        self.assertEqual(stats["max_late_ms"], 280)
+        self.assertEqual(stats["long_gaps"], 1)
+        self.assertEqual(stats["buffer_dry_events"], 0)
+        self.assertGreater(stats["buffered_ms"], 0)
+
+        cleared = self.audio.take_timing_stats()
+        self.assertEqual(
+            (cleared["late_frames"], cleared["max_late_ms"], cleared["long_gaps"]),
+            (0, 0, 0),
+        )
+
+    def test_timing_stats_count_buffer_running_dry(self) -> None:
+        prebuffer = audio_buffer.AUDIO_PREBUFFER_FRAMES
+        self.audio.read()
+        self.inner.push(*frames(prebuffer))
+        self.wait_until(lambda: self.buffered() == prebuffer)
+        self.read_frames(prebuffer)
+        self.assertEqual(self.audio.take_timing_stats()["buffer_dry_events"], 0)
+
+        with self.assertLogs("music-bot", level="INFO"):
+            self.assertEqual(self.audio.read(), OPUS_SILENCE)
+            self.inner.push(*frames(prebuffer, "r"))
+            self.wait_until(lambda: self.buffered() == prebuffer)
+            self.audio.read()
+
+        self.assertEqual(self.audio.take_timing_stats()["buffer_dry_events"], 1)
+
     def test_reads_ahead_only_up_to_the_buffer_limit(self) -> None:
         limit = audio_buffer.AUDIO_BUFFER_MAX_FRAMES
         self.audio.read()

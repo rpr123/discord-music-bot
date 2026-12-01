@@ -20,6 +20,9 @@ AUDIO_BUFFER_MAX_SECONDS = 10.0
 AUDIO_PREBUFFER_SECONDS = 2.0
 # A frame later than this restarts the clock instead of catching up.
 AUDIO_RESYNC_LATE_SECONDS = 0.06
+# Later than this, the send thread was paused or waiting for a voice reconnect
+# rather than stalled, so the gap is counted apart from stalls.
+AUDIO_LONG_GAP_SECONDS = 1.0
 
 AUDIO_BUFFER_MAX_FRAMES = round(AUDIO_BUFFER_MAX_SECONDS / AUDIO_FRAME_SECONDS)
 AUDIO_PREBUFFER_FRAMES = round(AUDIO_PREBUFFER_SECONDS / AUDIO_FRAME_SECONDS)
@@ -54,6 +57,10 @@ class BufferedOpusAudio(discord.AudioSource):
         self._started = False
         self._buffering_started_at = 0.0
         self._next_frame_at: float | None = None
+        self._late_frames = 0
+        self._max_late_seconds = 0.0
+        self._long_gaps = 0
+        self._dry_events = 0
 
     @property
     def _current_error(self) -> Exception | None:
@@ -85,6 +92,22 @@ class BufferedOpusAudio(discord.AudioSource):
 
     def is_opus(self) -> bool:
         return True
+
+    def take_timing_stats(self) -> dict[str, float | int]:
+        """Return send-thread timing counters since the last call and reset them."""
+        with self._condition:
+            stats = {
+                "late_frames": self._late_frames,
+                "max_late_ms": round(self._max_late_seconds * 1000),
+                "long_gaps": self._long_gaps,
+                "buffer_dry_events": self._dry_events,
+                "buffered_ms": round(len(self._frames) * AUDIO_FRAME_SECONDS * 1000),
+            }
+            self._late_frames = 0
+            self._max_late_seconds = 0.0
+            self._long_gaps = 0
+            self._dry_events = 0
+        return stats
 
     def cleanup(self) -> None:
         with self._condition:
@@ -139,14 +162,25 @@ class BufferedOpusAudio(discord.AudioSource):
             self._next_frame_at is None
             or now - self._next_frame_at > AUDIO_RESYNC_LATE_SECONDS
         ):
+            if self._next_frame_at is not None:
+                self._record_late_frame(now - self._next_frame_at)
             self._next_frame_at = now
         elif now < self._next_frame_at:
             self._sleep(self._next_frame_at - now)
         self._next_frame_at += AUDIO_FRAME_SECONDS
 
+    def _record_late_frame(self, late_seconds: float) -> None:
+        with self._condition:
+            if late_seconds > AUDIO_LONG_GAP_SECONDS:
+                self._long_gaps += 1
+                return
+            self._late_frames += 1
+            self._max_late_seconds = max(self._max_late_seconds, late_seconds)
+
     def _finish_buffering(self) -> None:
         self._buffering = False
         if self._started:
+            self._dry_events += 1
             logger.info(
                 "Audio buffer ran dry for %.1fs: %s",
                 self._clock() - self._buffering_started_at,
